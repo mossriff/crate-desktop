@@ -1,7 +1,8 @@
 //! Search (your library + the online catalog) and catalog album / artist pages.
 use super::library::{CoverRef, Card};
 use super::*;
-use crate::catalog::{dz_album_route, dz_artist_route, Payload, Results, SearchKind};
+use crate::catalog::{dz_album_route, dz_artist_route, Payload, Results, SearchKind, YtState};
+use crate_core::model::{PlSource, WebPlaylist};
 use super::overlay::{drag_ghost, item, plus_button, DragItem, MenuItem};
 use crate_core::deezer::{DzAlbum, DzArtist, DzTrack};
 use crate_core::model::Track;
@@ -26,7 +27,7 @@ fn section(title: &'static str) -> gpui::Div {
     div().pt_6().pb_3().text_xl().font_weight(FontWeight::BOLD).child(title)
 }
 
-fn green() -> gpui::Rgba {
+pub(super) fn green() -> gpui::Rgba {
     gpui::rgb(0x5cc98a)
 }
 
@@ -53,6 +54,30 @@ fn dz_artist_card(a: &DzArtist) -> Card {
         cover: CoverRef::Url(a.picture.clone()),
         round: true,
         open: Route::DzArtist(a.id),
+        play: None,
+        payload: None,
+    }
+}
+
+fn web_playlist_card(p: &WebPlaylist) -> Card {
+    let src = match p.source {
+        PlSource::Deezer => "Deezer",
+        PlSource::Youtube => "YouTube",
+    };
+    let mut sub = vec![src.to_string()];
+    if !p.owner.is_empty() {
+        sub.push(p.owner.clone());
+    }
+    if let Some(n) = p.count {
+        sub.push(songs(n as usize));
+    }
+    Card {
+        key: format!("wp-{src}-{}", p.id).into(),
+        title: p.title.clone().into(),
+        sub: sub.join(" \u{00b7} ").into(),
+        cover: CoverRef::Url(p.cover.clone()),
+        round: false,
+        open: Route::WebPlaylist(p.source, p.id.clone()),
         play: None,
         payload: None,
     }
@@ -305,7 +330,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(if cur { accent() } else { text() }).child(t.title.clone()))
-                            .child(div().truncate().text_sm().text_color(dim()).child(t.artist.clone())),
+                            .child(crate::links::artist_line(format!("lib-ar-{i}"), t, &self.model).text_sm().text_color(dim())),
                     )
                     .when(show_album, |d| d.child(div().flex_1().min_w_0().flex().text_sm().text_color(dim()).child(link(("lib-album", i), t.album.clone(), album_route, shell.clone()))))
                     .child(div().w(px(48.)).flex_none().text_sm().text_color(faint()).flex().justify_end().child(fmt_time(t.duration)))
@@ -317,6 +342,7 @@ impl Shell {
                             let t = t.clone();
                             s3.update(cx, |s, cx| {
                                 let mut items = Shell::queue_items(vec![t.clone()]);
+                                items.extend(Shell::go_items(&t));
                                 items.push(MenuItem::Sep);
                                 items.extend(s.add_items(Payload::Lib(vec![t]), true, cx));
                                 s.open_menu(ev.position, items, cx);
@@ -344,10 +370,12 @@ impl Shell {
             Some(Results::Tracks(t)) => Some(Results::Tracks(t.clone())),
             Some(Results::Albums(a)) => Some(Results::Albums(a.clone())),
             Some(Results::Artists(a)) => Some(Results::Artists(a.clone())),
+            Some(Results::Playlists(a)) => Some(Results::Playlists(a.clone())),
             Some(Results::Failed(e)) => Some(Results::Failed(e.clone())),
             None => None,
         };
-        let kinds = [(SearchKind::Track, "Songs"), (SearchKind::Album, "Albums"), (SearchKind::Artist, "Artists")];
+        let yt = m.yt_results.clone();
+        let kinds = [(SearchKind::Track, "Songs"), (SearchKind::Album, "Albums"), (SearchKind::Artist, "Artists"), (SearchKind::Playlist, "Playlists")];
         let top = div()
             .flex_none()
             .flex()
@@ -453,9 +481,10 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().text_lg().text_color(text()).font_weight(FontWeight::SEMIBOLD).child("Search any song, album or artist."))
+                    .child(div().text_lg().text_color(text()).font_weight(FontWeight::SEMIBOLD).child("Search any song, album, artist or playlist."))
                     .child("Songs you already have are marked with a green check and play straight away.")
                     .child("Anything else: drag it onto a playlist in the sidebar (or click +) and crate downloads it for you.")
+                    .child("Can't find something? Search YouTube at the bottom of the results, or paste a YouTube or Deezer link.")
                     .into_any_element(),
             );
         } else {
@@ -521,8 +550,41 @@ impl Shell {
                 None if searching => body.push(div().py_6().text_color(dim()).child("Searching…").into_any_element()),
                 None => {}
                 Some(Results::Failed(e)) => body.push(div().py_6().text_color(dim()).child(format!("Search failed: {e}")).into_any_element()),
-                Some(Results::Tracks(t)) if t.is_empty() => body.push(div().py_6().text_color(dim()).child("No results.").into_any_element()),
-                Some(Results::Tracks(t)) => body.extend(self.dz_rows(t, false, lay, cx)),
+                Some(Results::Tracks(t)) => {
+                    if t.is_empty() && yt.is_none() {
+                        body.push(div().py_6().text_color(dim()).child("No results.").into_any_element());
+                    }
+                    body.extend(self.dz_rows(t.clone(), false, lay, cx));
+                    // YouTube, for what the catalog doesn't have
+                    match yt {
+                        None => body.push(
+                            div()
+                                .pt_6()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(div().text_sm().text_color(dim()).child("Not what you're looking for?"))
+                                .child(Self::pill_button("yt-search", IconName::Search, "Search YouTube").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.model.update(cx, |m, cx| m.search_youtube(cx))
+                                })))
+                                .into_any_element(),
+                        ),
+                        Some(y) => {
+                            body.push(section(if t.is_empty() { "Not in the catalog. From YouTube:" } else { "From YouTube" }).into_any_element());
+                            match y {
+                                YtState::Searching => body.push(div().py_2().text_color(dim()).child("Searching YouTube\u{2026}").into_any_element()),
+                                YtState::Failed(e) => body.push(div().py_2().text_color(dim()).child(format!("YouTube search failed: {e}")).into_any_element()),
+                                YtState::Done(v) if v.is_empty() => body.push(div().py_2().text_color(dim()).child("Nothing on YouTube either.").into_any_element()),
+                                YtState::Done(v) => body.extend(self.dz_rows(v, false, lay, cx)),
+                            }
+                        }
+                    }
+                }
+                Some(Results::Playlists(p)) if p.is_empty() => body.push(div().py_6().text_color(dim()).child("No playlists found.").into_any_element()),
+                Some(Results::Playlists(p)) => {
+                    let cards: Vec<Card> = p.iter().map(web_playlist_card).collect();
+                    body.push(self.cards_wrap(&cards, avail, cx).into_any_element())
+                }
                 Some(Results::Albums(a)) => {
                     let cards: Vec<Card> = a.iter().map(dz_album_card).collect();
                     body.push(self.cards_wrap(&cards, avail, cx).into_any_element())
@@ -552,7 +614,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn pill_button(id: &'static str, ic: IconName, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    pub(super) fn pill_button(id: &'static str, ic: IconName, label: &'static str) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .flex()
@@ -581,6 +643,8 @@ impl Shell {
         let pad = if lay.content_w < 640. { 20. } else { 32. };
         let shell = cx.entity();
         let artist_route = tracks.first().and_then(dz_artist_route);
+        // the same album in your library (the one most of its songs you have are on)
+        let lib_album = most_common(tracks.iter().filter_map(|t| m.owned.get(&t.id)?.as_ref()).map(|t| t.album_id.clone()).filter(|a| !a.is_empty()));
         let mut details = vec![];
         if !album.year.is_empty() {
             details.push(album.year.clone());
@@ -632,6 +696,11 @@ impl Shell {
                 let items = this.add_items(Payload::Dz(t_add.to_vec()), all_owned, cx);
                 this.open_menu(ev.position(), items, cx);
             })))
+            .when_some(lib_album, |d, aid| {
+                d.child(Self::pill_button("dz-album-lib", IconName::Library, "In your library").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.go(Route::Album(aid.clone()), cx);
+                })))
+            })
             .when(!all_owned, |d| {
                 d.child(Self::pill_button("dz-album-dl", IconName::Download, "Download album").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let t = t_dl.to_vec();
@@ -650,6 +719,80 @@ impl Shell {
         div().size_full().flex().flex_col().child(scroll_area(content, &self.home_scroll, &self.home_smooth, cx.entity_id())).into_any_element()
     }
 
+    pub(super) fn web_playlist_page(&mut self, src: PlSource, id: &str, lay: Layout, cx: &mut Context<Self>) -> AnyElement {
+        let m = self.model.read(cx);
+        let key = (src, id.to_string());
+        let Some(page) = m.web_playlists.get(&key).cloned() else { return loading() };
+        let (pl, tracks) = (&page.0, Arc::new(page.1.clone()));
+        let have = tracks.iter().filter(|t| matches!(m.owned.get(&t.id), Some(Some(_)))).count();
+        let checking = tracks.iter().filter(|t| !m.owned.contains_key(&t.id)).count();
+        let cover = m.covers.get_url(pl.cover.as_deref());
+        let pad = if lay.content_w < 640. { 20. } else { 32. };
+        let total: f64 = tracks.iter().map(|t| t.duration).sum();
+        let mut details = vec![match src {
+            PlSource::Deezer => "Deezer".to_string(),
+            PlSource::Youtube => "YouTube".to_string(),
+        }];
+        if !pl.owner.is_empty() {
+            details.push(format!("by {}", pl.owner));
+        }
+        details.push(songs(tracks.len()));
+        details.push(fmt_long(total));
+        details.push(if checking > 0 { "checking which you have\u{2026}".to_string() } else { format!("{have} in your library") });
+        let sub = div().text_color(dim()).truncate().child(details.join(" \u{00b7} ")).into_any_element();
+        let t_play = tracks.clone();
+        let (k1, k2) = (key.clone(), key.clone());
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px(px(pad))
+            .pb_4()
+            .child(
+                div()
+                    .id("wp-play")
+                    .size(px(54.))
+                    .rounded_full()
+                    .bg(accent())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .tooltip(tip("Play the songs you have"))
+                    .child(icon(IconName::Play, 24., accent_ink()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let t = t_play.clone();
+                        this.model.update(cx, |m, cx| m.play_owned(&t, 0, cx));
+                    })),
+            )
+            .child(Self::pill_button("wp-save", IconName::ListPlus, "Save to your playlists").on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let (a, b) = (k1.clone(), k2.clone());
+                let items = vec![
+                    MenuItem::Header("Save as a playlist".into()),
+                    item(IconName::ListPlus, format!("With the {have} songs you have"), move |s, _, cx| {
+                        let k = a.clone();
+                        s.model.update(cx, |m, cx| m.save_web_playlist(k, false, cx));
+                    }),
+                    item(IconName::Download, "And download the missing ones", move |s, _, cx| {
+                        let k = b.clone();
+                        s.model.update(cx, |m, cx| m.save_web_playlist(k, true, cx));
+                    }),
+                ];
+                this.open_menu(ev.position(), items, cx);
+            })));
+        let rows = self.dz_rows(tracks, true, lay, cx);
+        let content = div()
+            .id("web-playlist")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.home_scroll)
+            .child(hero(cover, false, "PLAYLIST", pl.title.clone(), sub, lay))
+            .child(actions)
+            .child(div().px(px(pad - 8.)).pb_8().flex().flex_col().children(rows));
+        div().size_full().flex().flex_col().child(scroll_area(content, &self.home_scroll, &self.home_smooth, cx.entity_id())).into_any_element()
+    }
+
     pub(super) fn dz_artist_page(&mut self, id: u64, lay: Layout, cx: &mut Context<Self>) -> AnyElement {
         let m = self.model.read(cx);
         let Some(page) = m.dz_artists.get(&id).cloned() else { return loading() };
@@ -660,8 +803,18 @@ impl Shell {
         let sub = div().text_color(dim()).child(format!("{} fans", group_thousands(artist.fans))).into_any_element();
         let full: Vec<Card> = albums.iter().filter(|a| a.kind == "album").map(dz_album_card).collect();
         let singles: Vec<Card> = albums.iter().filter(|a| a.kind != "album").map(dz_album_card).collect();
+        // the same artist in your library, found through their popular songs you have
+        let name = artist.name.to_lowercase();
+        let lib_artist = most_common(top.iter().filter_map(|t| m.owned.get(&t.id)?.as_ref()).filter_map(|t| {
+            t.artist_parts().into_iter().find(|(n, id)| id.is_some() && n.to_lowercase() == name).and_then(|p| p.1).or_else(|| t.artist_id.clone())
+        }));
         let rows = self.dz_rows(top.clone(), false, lay, cx);
         let mut inner = div().px(px(pad)).pb_8().flex().flex_col();
+        if let Some(aid) = lib_artist {
+            inner = inner.child(div().pt_2().flex().child(Self::pill_button("dz-artist-lib", IconName::Library, "In your library").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.go(Route::Artist(aid.clone()), cx);
+            }))));
+        }
         if !rows.is_empty() {
             inner = inner.child(section("Popular")).child(div().mx(px(-8.)).flex().flex_col().children(rows));
         }
@@ -680,4 +833,16 @@ impl Shell {
             .child(inner);
         div().size_full().flex().flex_col().child(scroll_area(content, &self.home_scroll, &self.home_smooth, cx.entity_id())).into_any_element()
     }
+}
+
+/// The value seen most often (the first of equals), if any.
+fn most_common(it: impl Iterator<Item = String>) -> Option<String> {
+    let mut seen: Vec<(String, usize)> = vec![];
+    for x in it {
+        match seen.iter_mut().find(|(v, _)| *v == x) {
+            Some(e) => e.1 += 1,
+            None => seen.push((x, 1)),
+        }
+    }
+    seen.into_iter().rev().max_by_key(|e| e.1).map(|e| e.0)
 }

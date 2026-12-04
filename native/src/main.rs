@@ -6,6 +6,7 @@ mod edit;
 mod imgcache;
 mod importer;
 mod onboarding;
+mod links;
 mod lyrics_view;
 mod model;
 mod player_bar;
@@ -24,7 +25,7 @@ gpui_kit_assets::icon_assets!(CrateIcons, [
     Play, Pause, Shuffle, Repeat, Repeat1, SkipBack, SkipForward, ListMusic, House, Library, Search, Mic,
     Download, Plus, X, ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Music, Volume1, Volume2, VolumeX,
     LoaderCircle, Check, ListPlus, ListEnd, ListStart, RotateCw, CircleCheck, CircleAlert, Headphones,
-    Ellipsis, Pencil, Trash, Undo2, ListMinus, Settings, Clock, ImagePlus, ImageMinus
+    Ellipsis, Pencil, Trash, Undo2, ListMinus, Settings, Clock, ImagePlus, ImageMinus, Disc3, MicVocal, ArrowDownUp
 ]);
 
 /// Our icons first, then gpui-component's own defaults (input clear buttons etc.).

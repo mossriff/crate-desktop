@@ -118,6 +118,7 @@ impl Client {
                 song_count: p["songCount"].as_u64().unwrap_or(0),
                 duration: p["duration"].as_f64().unwrap_or(0.0),
                 cover_art: p["coverArt"].as_str().map(str::to_string),
+                created: p["created"].as_str().map(str::to_string),
             })
             .collect())
     }

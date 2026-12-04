@@ -202,7 +202,7 @@ impl Render for LyricsView {
                     .flex()
                     .flex_col()
                     .child(div().truncate().text_xl().font_weight(FontWeight::BOLD).child(t.title.clone()))
-                    .child(div().truncate().text_color(dim()).child(t.artist.clone())),
+                    .child(crate::links::artist_line("lyr-ar", &t, &self.model).text_color(dim())),
             )
             .when(japanese, |d| {
                 d.child(

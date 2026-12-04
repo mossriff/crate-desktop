@@ -281,6 +281,7 @@ impl Shell {
         let sub = div().text_color(dim()).child(format!("{} album{} in your library", albums.len(), if albums.len() == 1 { "" } else { "s" })).into_any_element();
         let pad = if lay.content_w < 640. { 20. } else { 32. };
         let artist_id = artist.id.clone();
+        let artist_name = artist.name.clone();
         let top = div()
             .flex_none()
             .flex()
@@ -304,7 +305,11 @@ impl Shell {
                             let id = artist_id.clone();
                             this.model.update(cx, |m, cx| m.play_artist(id, cx));
                         })),
-                ),
+                )
+                .child(Self::pill_button("artist-more", IconName::Search, "More by this artist").tooltip(tip("Their other albums and songs, including ones you don't have")).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let n = artist_name.clone();
+                    this.model.update(cx, |m, cx| m.open_dz_artist_named(n, cx));
+                }))),
             )
             .child(div().px(px(pad)).pt_4().pb_3().text_xl().font_weight(FontWeight::BOLD).child("Albums"))
             .into_any_element();

@@ -164,7 +164,9 @@ impl Render for PlayerBar {
                             .items_center()
                             .gap_3p5()
                             .min_w_0()
-                            .when(show_cover, |d| d.child(match cover {
+                            .when(show_cover, |d| d.child(div().id("bar-cover").flex_none().cursor_pointer().tooltip(|w, cx| Tooltip::new("Lyrics").build(w, cx)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.model.update(cx, |m, cx| m.toggle_lyrics(cx))
+                            })).child(match cover {
                                 // new song: its cover fades in
                                 Some(p) => img(p).size(px(58.)).rounded(px(6.)).object_fit(ObjectFit::Cover).flex_none().with_animation(
                                     gpui::SharedString::from(format!("barcover-{}", cur.as_ref().map(|t| t.id.as_str()).unwrap_or(""))),
@@ -172,14 +174,14 @@ impl Render for PlayerBar {
                                     |d, t| d.opacity(t),
                                 ).into_any_element(),
                                 None => div().size(px(58.)).rounded(px(6.)).bg(panel2()).flex_none().into_any_element(),
-                            }))
+                            })))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
-                                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
-                                    .child(div().truncate().text_sm().text_color(dim()).child(t.artist.clone())),
+                                    .child(div().flex().min_w_0().font_weight(FontWeight::SEMIBOLD).child(crate::links::link("bar-title", t.title.clone(), (!t.album_id.is_empty()).then(|| crate::model::Route::Album(t.album_id.clone())), self.model.clone())))
+                                    .child(crate::links::artist_line("bar-ar", t, &self.model).text_sm().text_color(dim())),
                             )
                     })),
             )

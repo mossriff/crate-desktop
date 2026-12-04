@@ -34,6 +34,8 @@ mod overlay;
 mod search;
 #[path = "settings_ui.rs"]
 mod settings_ui;
+#[path = "recs_ui.rs"]
+mod recs_ui;
 #[path = "import_ui.rs"]
 mod import_ui;
 
@@ -559,7 +561,7 @@ impl Shell {
                 this.model.update(cx, |m, cx| m.add_to(None, p, cx));
             }))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(Route::Library, cx)));
-        let search_on = matches!(route, Route::Search | Route::DzAlbum(_) | Route::DzArtist(_));
+        let search_on = matches!(route, Route::Search | Route::DzAlbum(_) | Route::DzArtist(_) | Route::WebPlaylist(..));
         let search = nav("nav-search", IconName::Search, "Search", search_on).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.go(Route::Search, cx);
             this.search_input.update(cx, |i, cx| i.focus(window, cx));
@@ -584,8 +586,9 @@ impl Shell {
             .when(!compact, |d| d.child("Home"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(Route::Home, cx)));
 
+        let reorderable = m.pl_sort == crate::model::PlSort::Custom;
         let pls: Vec<AnyElement> = m
-            .playlists
+            .sidebar_playlists()
             .iter()
             .map(|p| {
                 let on = route == Route::Playlist(p.id.clone());
@@ -622,6 +625,21 @@ impl Shell {
                         move |this, d: &DragItem, _, cx| {
                             let (pid, pl) = (pid.clone(), (*d.payload).clone());
                             this.model.update(cx, |m, cx| m.add_to(Some(pid), pl, cx));
+                        }
+                    }))
+                    // drag playlists to put them in your own order
+                    .on_drag(overlay::PlDrag { id: p.id.clone(), label: p.name.clone().into() }, |d, _, _, cx| overlay::pl_drag_ghost(d, cx))
+                    .drag_over::<overlay::PlDrag>({
+                        let pid = p.id.clone();
+                        move |s, d, _, _| if d.id == pid { s } else { s.bg(accent_drop()) }
+                    })
+                    .on_drop(cx.listener({
+                        let pid = p.id.clone();
+                        move |this, d: &overlay::PlDrag, _, cx| {
+                            if d.id != pid {
+                                let from = d.id.clone();
+                                this.model.update(cx, |m, cx| m.move_playlist(&from, &pid, cx));
+                            }
                         }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener({
@@ -681,7 +699,40 @@ impl Shell {
             .child(if compact {
                 div().mx_4().my_3().h(px(1.)).bg(line()).into_any_element()
             } else {
-                div().px_5().pt_5().pb_2().text_xs().font_weight(FontWeight::BOLD).text_color(faint()).child("PLAYLISTS").into_any_element()
+                div()
+                    .pl_5()
+                    .pr_3()
+                    .pt_4()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_xs().font_weight(FontWeight::BOLD).text_color(faint()).child("PLAYLISTS"))
+                    .child(
+                        div()
+                            .id("pl-sort")
+                            .p_1p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover()))
+                            .tooltip(tip(if reorderable { "Sort playlists (or drag them to reorder)" } else { "Sort playlists" }))
+                            .child(icon(IconName::ArrowDownUp, 15., dim()))
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                let items = Shell::pl_sort_items(this.model.read(cx).pl_sort);
+                                this.open_menu(ev.position(), items, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("pl-new")
+                            .p_1p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover()))
+                            .tooltip(tip("New playlist"))
+                            .child(icon(IconName::Plus, 16., dim()))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ask_playlist_name(None, window, cx))),
+                    )
+                    .into_any_element()
             })
             .child(scroll_area(
                 div().id("pls").size_full().overflow_y_scroll().track_scroll(&self.side_scroll).pl_2p5().pr(px(GUTTER)).pb_3().flex().flex_col().children(pls),
@@ -919,6 +970,10 @@ impl Shell {
         // a playlist in its own order can be rearranged by dragging songs onto each other
         let editable = matches!(&m.route, Route::Playlist(p) if *p == pl.id);
         let reorder = (editable && sort.key.is_none()).then(|| pl.id.clone());
+        // suggested songs, as extra rows after the playlist's own (not while filtering)
+        let rec_els: Vec<AnyElement> = if editable && filter.is_empty() { self.rec_rows(&pl.id, cov, show_album, cx) } else { vec![] };
+        let n_recs = rec_els.len();
+        let rec_cells = Rc::new(std::cell::RefCell::new(rec_els.into_iter().map(Some).collect::<Vec<_>>()));
         // every selected row drags the whole selection; built once per frame, shared by all
         let sel_drag = (picked.len() > 1).then(|| {
             let sel: Vec<usize> = rows.iter().copied().filter(|k| picked.contains(k)).collect();
@@ -926,20 +981,26 @@ impl Shell {
             DragItem::shared(Rc::new(Payload::Lib(tracks)), reorder.clone().map(|p| (p, Rc::new(sel))))
         });
         let shell = cx.entity();
+        let model = self.model.clone();
         // the list reaches the page edge (so its scrollbar does); rows keep the page margin on the right
         let row_pr = f32::max(pad - 8., GUTTER);
-        let list = uniform_list("songs", rows.len() + lead, move |range, _window, _cx| {
+        let list = uniform_list("songs", rows.len() + lead + n_recs, move |range, _window, _cx| {
             range
                 .map(|i| {
                     if i < lead {
                         return div().w_full().h(px(row)).child(div().id(i));
                     }
                     let n = i - lead; // position among the shown songs
+                    if n >= rows_for_list.len() {
+                        // a suggestion (each is drawn once per frame, then handed over here)
+                        let el = rec_cells.borrow_mut().get_mut(n - rows_for_list.len()).and_then(Option::take);
+                        return div().w_full().h(px(row)).pr(px(row_pr)).children(el);
+                    }
                     let k = rows_for_list[n];
                     let t = &pl_for_list.tracks[k];
                     let cur = cur_id.as_deref() == Some(t.id.as_str());
                     let sel = picked.contains(&k);
-                    let (shell, shell2, shell3, shell4) = (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+                    let (shell, shell2, shell4) = (shell.clone(), shell.clone(), shell.clone());
                     let drag = match (&sel_drag, sel) {
                         (Some(d), true) => d.clone(),
                         _ => DragItem::shared(Rc::new(Payload::Lib(vec![t.clone()])), reorder.clone().map(|p| (p, Rc::new(vec![k])))),
@@ -997,6 +1058,9 @@ impl Shell {
                                     items.push(MenuItem::Header(format!("{n} songs selected").into()));
                                 }
                                 items.extend(Shell::queue_items(tracks.clone()));
+                                if n == 1 {
+                                    items.extend(Shell::go_items(&tracks[0]));
+                                }
                                 items.push(MenuItem::Sep);
                                 items.extend(s.add_items(Payload::Lib(tracks), true, cx));
                                 if s.editable_pid(cx).is_some() {
@@ -1049,29 +1113,10 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(if cur { accent() } else { text() }).child(t.title.clone()))
-                                .child(div().truncate().text_sm().text_color(dim()).child(t.artist.clone())),
+                                .child(crate::links::artist_line(format!("row-ar-{i}"), t, &model).text_sm().text_color(dim())),
                         )
                         .when(show_album, |d| {
-                            let (album_id, shell3) = (t.album_id.clone(), shell3.clone());
-                            d.child(
-                                div().flex_1().min_w_0().flex().child(
-                                    div()
-                                        .id(("album-link", i))
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(dim())
-                                        .when(!album_id.is_empty(), |d| d.cursor_pointer().hover(|s| s.text_color(text()).underline()))
-                                        .child(t.album.clone())
-                                        .on_click(move |_: &ClickEvent, _, cx| {
-                                            if !album_id.is_empty() {
-                                                cx.stop_propagation();
-                                                let r = Route::Album(album_id.clone());
-                                                shell3.update(cx, |s, cx| s.go(r, cx));
-                                            }
-                                        }),
-                                ),
-                            )
+                            d.child(div().flex_1().min_w_0().flex().text_sm().text_color(dim()).child(crate::links::album_link(("album-link", i), t, &model)))
                         })
                         .when(show_date, |d| {
                             d.child(div().w(px(120.)).flex_none().text_sm().text_color(dim()).child(t.created.as_deref().map(|c| c.chars().take(10).collect::<String>()).unwrap_or_default()))
@@ -1315,7 +1360,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .child(div().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(if cur { accent() } else { text() }).child(t.title.clone()))
-                        .child(div().truncate().text_xs().text_color(dim()).child(t.artist.clone())),
+                        .child(crate::links::artist_line(format!("q-ar-{k}"), t, &self.model).text_xs().text_color(dim())),
                 )
                 .when(!cur, |d| {
                     d.child(
@@ -1522,6 +1567,8 @@ impl Render for Shell {
         if self.prompt.is_none() {
             if let Some((pid, image)) = self.model.update(cx, |m, _| m.cover_wants_password.take()) {
                 self.open_prompt(overlay::PromptKind::CoverPassword(pid, image), window, cx);
+            } else if let Some((pid, t)) = self.model.update(cx, |m, _| m.name_wanted.take()) {
+                self.open_prompt(overlay::PromptKind::SongName(pid, t), window, cx);
             }
         }
         if !matches!(route, Route::Setup(_)) {
@@ -1549,6 +1596,7 @@ impl Render for Shell {
             Route::Search => self.search_page(lay, cx),
             Route::DzAlbum(id) => self.dz_album_page(*id, lay, cx),
             Route::DzArtist(id) => self.dz_artist_page(*id, lay, cx),
+            Route::WebPlaylist(src, id) => self.web_playlist_page(*src, id, lay, cx),
             Route::Lyrics => self.lyrics_view.clone().into_any_element(),
             Route::Settings => self.settings_page(lay, cx),
             Route::Setup(step) => self.setup_page(*step, window, cx),

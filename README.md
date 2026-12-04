@@ -44,7 +44,8 @@ What does that mean for you:
 ## Features
 
 - **Your library, modern.** Playlists, albums and artists, search, a queue, shuffle and
-  repeat, gapless playback and media keys all similar in style to Spotify's layout.
+  repeat, gapless playback and media keys all similar in style to Spotify's layout. Artist and
+  album names link to their pages everywhere, including the player bar.
 - **Discord status.** With [mprisence](https://github.com/lazykern/mprisence) running, Discord shows
   what you're playing: album art, song, artist and album. It also works with media keys and your
   desktop's "now playing" widget.
@@ -55,6 +56,16 @@ What does that mean for you:
   downloads it from Soulseek (or YouTube if Soulseek doesn't have it), tags it with proper
   artist, album, cover and track details, files it into your library, and adds it to the
   playlist you picked.
+- **YouTube for the niche stuff.** When the catalog doesn't have a song, crate searches YouTube
+  for it (or click "Search YouTube" under any results, or paste a video link). For plain videos
+  crate guesses the artist and title from the video's name and lets you fix them before it
+  downloads.
+- **Playlists other people made.** Search playlists on Deezer and YouTube, or paste a link to
+  one. Play the songs you already have, or save it as your own playlist, with or without
+  downloading the rest.
+- **Recommended songs** at the bottom of your playlists, by artists that fans of the playlist's
+  artists also listen to. These come from Deezer's "fans also like" lists, not AI. Songs you
+  have are added straight away, the rest are downloaded.
 - **Import from Spotify.** Export your playlists with [Exportify](https://exportify.net) and give
   crate the CSV files. Songs you already have go straight in, the rest are downloaded into the
   playlist.
@@ -68,6 +79,7 @@ What does that mean for you:
 - **Synced lyrics**, with romaji under Japanese lyrics if you want it.
 - **Volume normalization** while playing. Your files are never changed for this.
 - **Playlist editing**: drag to reorder, multi-select, rename, your own cover picture, and undo.
+  The sidebar's playlists can be dragged into your own order or sorted, and **+** makes a new one.
 
 <p align="center"><img src="docs/screenshots/album.png" width="85%" alt="An album page"></p>
 
@@ -146,8 +158,10 @@ ones who even allowed this to be possible:
 - [Soulseek](https://www.slsknet.org/), and the people sharing their collections on it, are where
   the music comes from. [sockseek](https://github.com/fiso64/sockseek) does the searching and
   downloading.
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) is the YouTube fallback.
-- The [Deezer API](https://developers.deezer.com/) provides catalog search, tags and covers.
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) downloads from YouTube, and YouTube Music's search
+  finds songs and playlists the catalog doesn't have.
+- The [Deezer API](https://developers.deezer.com/) provides catalog search, playlists,
+  recommendations, tags and covers.
   crate doesn't stream anything from Deezer.
 - [LRCLIB](https://lrclib.net/) provides lyrics.
 - [Chromaprint](https://acoustid.org/chromaprint) does the audio fingerprints, and

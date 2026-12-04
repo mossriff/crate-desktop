@@ -1,6 +1,7 @@
 //! Deezer's free public catalog API: search, albums, artists and full tag data.
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use crate::model::{PlSource, WebPlaylist};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,12 @@ pub struct DzTrack {
     pub album_id: Option<u64>,
     pub cover: Option<String>,
     pub cover_small: Option<String>,
+    /// a YouTube video instead of a Deezer song (see youtube.rs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yt: Option<String>,
+    /// artist and title were guessed from a video's title
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -77,7 +84,30 @@ pub fn track_from(t: &Value, album: Option<&Value>) -> DzTrack {
         album_id: al["id"].as_u64(),
         cover: os(&al["cover_medium"]),
         cover_small: os(&al["cover_small"]),
+        ..Default::default()
     }
+}
+
+pub fn playlist_from(p: &Value) -> WebPlaylist {
+    WebPlaylist {
+        source: PlSource::Deezer,
+        id: p["id"].as_u64().map(|i| i.to_string()).unwrap_or_default(),
+        title: s(&p["title"]),
+        owner: os(&p["user"]["name"]).or_else(|| os(&p["creator"]["name"])).unwrap_or_default(),
+        cover: os(&p["picture_big"]).or_else(|| os(&p["picture_medium"])),
+        count: p["nb_tracks"].as_u64(),
+    }
+}
+
+/// The playlist id in a Deezer link ("deezer.com/…/playlist/123").
+pub fn playlist_id_in(s: &str) -> Option<String> {
+    let s = s.trim();
+    if !s.contains("deezer.com/") {
+        return None;
+    }
+    let k = s.find("/playlist/")? + 10;
+    let id: String = s[k..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!id.is_empty()).then_some(id)
 }
 
 pub fn album_from(a: &Value, artist_name: Option<&str>) -> DzAlbum {
@@ -170,6 +200,51 @@ impl Deezer {
                 fans: a["nb_fan"].as_u64().unwrap_or(0),
             })
             .collect())
+    }
+
+    /// Artists Deezer's listeners also like.
+    pub fn related_artists(&self, id: u64) -> Result<Vec<DzArtist>> {
+        Ok(Self::data(&self.get(&format!("/artist/{id}/related"), &[("limit", "20")])?)
+            .iter()
+            .map(|a| DzArtist { id: a["id"].as_u64().unwrap_or(0), name: s(&a["name"]), picture: os(&a["picture_medium"]), fans: a["nb_fan"].as_u64().unwrap_or(0) })
+            .collect())
+    }
+
+    /// An artist's most played songs.
+    pub fn artist_top(&self, id: u64, limit: usize) -> Result<Vec<DzTrack>> {
+        let n = limit.to_string();
+        Ok(Self::data(&self.get(&format!("/artist/{id}/top"), &[("limit", n.as_str())])?).iter().map(|t| track_from(t, None)).collect())
+    }
+
+    pub fn search_playlists(&self, q: &str) -> Result<Vec<WebPlaylist>> {
+        Ok(Self::data(&self.get("/search/playlist", &[("q", q), ("limit", "30")])?).iter().map(playlist_from).collect())
+    }
+
+    /// Deezer's popular playlists right now.
+    pub fn chart_playlists(&self) -> Result<Vec<WebPlaylist>> {
+        Ok(Self::data(&self.get("/chart/0/playlists", &[("limit", "30")])?).iter().map(playlist_from).collect())
+    }
+
+    /// A playlist's details and songs (up to `max`).
+    pub fn playlist(&self, id: &str, max: usize) -> Result<(WebPlaylist, Vec<DzTrack>)> {
+        let v = self.get(&format!("/playlist/{id}"), &[])?;
+        let pl = playlist_from(&v);
+        let mut tracks: Vec<DzTrack> = vec![];
+        while tracks.len() < max {
+            let index = tracks.len().to_string();
+            let page = self.get(&format!("/playlist/{id}/tracks"), &[("limit", "100"), ("index", index.as_str())])?;
+            let got = Self::data(&page);
+            if got.is_empty() {
+                break;
+            }
+            // songs Deezer can't play anymore are kept in playlists, unreadable
+            tracks.extend(got.iter().filter(|t| t["readable"].as_bool() != Some(false)).map(|t| track_from(t, None)));
+            if got.len() < 100 {
+                break;
+            }
+        }
+        tracks.truncate(max);
+        Ok((WebPlaylist { count: Some(tracks.len() as u64), ..pl }, tracks))
     }
 
     pub fn album(&self, id: u64) -> Result<(DzAlbum, Vec<DzTrack>)> {

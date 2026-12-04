@@ -45,7 +45,11 @@ impl Preview {
                             events.previewing(Some(id)); // show it as active while it loads
                             let (g, ltx) = (gen, loaded_tx.clone());
                             std::thread::spawn(move || {
-                                let _ = ltx.send((g, id, volume, crate::http_get(&url)));
+                                let bytes = match url.strip_prefix("yt:") {
+                                    Some(video) => crate::youtube::preview_mp3(video),
+                                    None => crate::http_get(&url),
+                                };
+                                let _ = ltx.send((g, id, volume, bytes));
                             });
                         }
                         Ok(Cmd::Stop) => {

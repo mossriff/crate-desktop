@@ -377,6 +377,7 @@ impl Downloads {
                 last_retry = Instant::now();
                 self.retry_playlist_adds();
             }
+            self.start_youtube();
             let budget = SEARCH_LIMIT.saturating_sub(self.limiter().used);
             if budget == 0 {
                 self.changed(false); // keeps the countdown fresh in the UI
@@ -388,7 +389,7 @@ impl Downloads {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|j| j.status == Status::Queued)
+                .filter(|j| j.status == Status::Queued && j.track.yt.is_none())
                 .take(budget.min(25))
                 .cloned()
                 .collect();
@@ -406,6 +407,74 @@ impl Downloads {
                 }
             }
             self.wake(); // look for more right away
+        }
+    }
+
+    /// YouTube songs skip Soulseek: their video is downloaded straight away (a few at a time).
+    fn start_youtube(&self) {
+        let picked: Vec<Job> = {
+            let mut jobs = self.inner.jobs.lock().unwrap();
+            let busy = jobs.iter().filter(|j| j.track.yt.is_some() && matches!(j.status, Status::Downloading | Status::Searching)).count();
+            let mut picked = vec![];
+            for j in jobs.iter_mut().filter(|j| j.status == Status::Queued && j.track.yt.is_some()).take(3usize.saturating_sub(busy)) {
+                j.status = Status::Downloading;
+                j.source = Some(Source::Youtube);
+                j.message = None;
+                j.progress = Some(0.0);
+                picked.push(j.clone());
+            }
+            picked
+        };
+        if picked.is_empty() {
+            return;
+        }
+        self.changed(true);
+        for job in picked {
+            let d = self.clone();
+            thread::spawn(move || {
+                let video = job.track.yt.clone().unwrap_or_default();
+                let dir = data_dir().join("incoming").join(format!("yt-{}", job.id));
+                let mut last = 0.0;
+                let r = crate::youtube::download(&video, &dir, |p| {
+                    if p - last >= 2.0 || p >= 100.0 {
+                        last = p;
+                        d.update(&job.id, |x| x.progress = Some(p));
+                    }
+                });
+                match r {
+                    Ok(path) => d.postprocess(&job.id, path),
+                    Err(e) => d.update(&job.id, |x| {
+                        x.status = Status::Failed;
+                        x.message = Some(format!("{e:#}"));
+                    }),
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                d.wake();
+            });
+        }
+    }
+
+    /// Tags for a YouTube song: the catalog's full tags when Deezer has the same song, else
+    /// what YouTube says.
+    fn youtube_meta(&self, t: &DzTrack) -> TagMeta {
+        let q = format!("artist:\"{}\" track:\"{}\"", t.artist, t.title);
+        let same = self.inner.dz.search_tracks(&q).ok().and_then(|r| {
+            r.into_iter().find(|d| {
+                crate::library::norm(&d.title) == crate::library::norm(&t.title)
+                    && d.artist.to_lowercase() == t.artist.to_lowercase()
+                    && (t.duration <= 0.0 || (d.duration - t.duration).abs() <= 4.0)
+            })
+        });
+        if let Some(meta) = same.and_then(|d| self.inner.dz.tag_meta(&d).ok()) {
+            return meta;
+        }
+        TagMeta {
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album_artist: t.artist.clone(),
+            album: t.album.clone(),
+            cover_url: t.cover.clone(),
+            ..Default::default()
         }
     }
 
@@ -612,7 +681,7 @@ impl Downloads {
         } else if ext == "webm" {
             path = ffmpeg(&path, "opus", &["-vn", "-c:a", "copy"])?;
         }
-        let mut meta = self.inner.dz.tag_meta(&job.track)?;
+        let mut meta = if job.track.yt.is_some() { self.youtube_meta(&job.track) } else { self.inner.dz.tag_meta(&job.track)? };
         write_tags(&path, &meta)?;
         if crate::fixer::auto() {
             match crate::fixer::on_download(&self.inner.library, &path, &meta.album_artist, &meta.album) {
@@ -770,4 +839,35 @@ pub fn safe(s: &str) -> String {
     let out: String = trimmed.chars().take(120).collect();
     let out = out.trim().to_string();
     if out.is_empty() { "_".into() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// YouTube downloads arrive as Opus in WebM: remuxed to .opus, then tagged like the rest.
+    #[test]
+    fn youtube_audio_gets_tagged() {
+        let dir = std::env::temp_dir().join(format!("crate-tag-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let webm = dir.join("x.webm");
+        let ok = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "libopus"])
+            .arg(&webm)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("no ffmpeg with opus; skipped");
+            return;
+        }
+        let opus = ffmpeg(&webm, "opus", &["-vn", "-c:a", "copy"]).unwrap();
+        let meta = TagMeta { title: "Olson".into(), artist: "Boards of Canada".into(), album_artist: "Boards of Canada".into(), album: "Music Has the Right to Children".into(), ..Default::default() };
+        write_tags(&opus, &meta).unwrap();
+        let f = lofty::read_from_path(&opus).unwrap();
+        let t = f.primary_tag().unwrap();
+        assert_eq!(t.title().as_deref(), Some("Olson"));
+        assert_eq!(t.artist().as_deref(), Some("Boards of Canada"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

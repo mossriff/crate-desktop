@@ -35,6 +35,8 @@ pub(super) enum PromptKind {
     Delete(String),
     /// Navidrome's password, to change this playlist's cover to this picture (None = automatic)
     CoverPassword(String, Option<std::path::PathBuf>),
+    /// check a YouTube video's guessed "Artist - Title" before it's downloaded into a playlist
+    SongName(Option<String>, crate_core::deezer::DzTrack),
 }
 
 pub(super) struct Prompt {
@@ -86,7 +88,26 @@ pub(super) fn drag_ghost(d: &DragItem, cx: &mut App) -> Entity<DragGhost> {
     cx.new(|_| DragGhost(d.label.clone()))
 }
 
+/// A playlist being dragged in the sidebar, to reorder it.
+pub(super) struct PlDrag {
+    pub id: String,
+    pub label: SharedString,
+}
+
+pub(super) fn pl_drag_ghost(d: &PlDrag, cx: &mut App) -> Entity<DragGhost> {
+    cx.new(|_| DragGhost(d.label.clone()))
+}
+
 impl Shell {
+    /// The sidebar's sort menu for playlists.
+    pub(super) fn pl_sort_items(cur: crate::model::PlSort) -> Vec<MenuItem> {
+        let mut v = vec![MenuItem::Header("Sort playlists".into())];
+        for s in crate::model::PlSort::ALL {
+            v.push(choice(s.label(), s == cur, move |sh, _, cx| sh.model.update(cx, |m, cx| m.set_pl_sort(s, cx))));
+        }
+        v
+    }
+
     /// CRATE_DEMO_MENU test hook.
     pub fn demo_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut items = Shell::queue_items(vec![]);
@@ -149,6 +170,25 @@ impl Shell {
         ]
     }
 
+    /// Go to album / Go to artist (each credited artist) for one library song.
+    pub(super) fn go_items(t: &crate_core::model::Track) -> Vec<MenuItem> {
+        let mut v = vec![];
+        if !t.album_id.is_empty() {
+            let id = t.album_id.clone();
+            v.push(item(IconName::Disc3, "Go to album", move |s, _, cx| s.go(Route::Album(id.clone()), cx)));
+        }
+        let artists: Vec<(String, String)> = t.artist_parts().into_iter().filter_map(|(n, id)| Some((n, id?))).collect();
+        let one = artists.len() == 1;
+        for (name, id) in artists {
+            let label = if one { "Go to artist".to_string() } else { format!("Go to {name}") };
+            v.push(item(IconName::MicVocal, label, move |s, _, cx| s.go(Route::Artist(id.clone()), cx)));
+        }
+        if !v.is_empty() {
+            v.insert(0, MenuItem::Sep);
+        }
+        v
+    }
+
     pub(super) fn ask_playlist_name(&mut self, then: Option<Payload>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_prompt(PromptKind::NewPlaylist(then), window, cx);
     }
@@ -191,6 +231,7 @@ impl Shell {
                 PromptKind::Describe(pid) => (Some("Add an optional description"), m.cache.get(pid).and_then(|p| p.comment.clone()).unwrap_or_default()),
                 PromptKind::Delete(_) => (None, String::new()),
                 PromptKind::CoverPassword(..) => (Some("Navidrome password"), String::new()),
+                PromptKind::SongName(_, t) => (Some("Artist - Title"), format!("{} - {}", t.artist, t.title)),
             }
         };
         let (input, sub) = match placeholder {
@@ -229,11 +270,19 @@ impl Shell {
         let value = p.input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         window.focus(&self.focus, cx);
         self.model.update(cx, |m, cx| match p.kind {
-            PromptKind::NewPlaylist(then) if !value.is_empty() => m.create_playlist(value, then, cx),
+            PromptKind::NewPlaylist(then) if !value.is_empty() => m.create_playlist(value, then, false, cx),
             PromptKind::Rename(pid) if !value.is_empty() => m.rename_playlist(pid, value, cx),
             PromptKind::Describe(pid) => m.set_playlist_comment(pid, value, cx),
             PromptKind::Delete(pid) => m.delete_playlist(pid, cx),
             PromptKind::CoverPassword(pid, image) if !value.is_empty() => m.set_playlist_cover(pid, image, Some(value), cx),
+            PromptKind::SongName(pid, mut t) if !value.is_empty() => {
+                match value.split_once(" - ") {
+                    Some((a, ti)) if !a.trim().is_empty() && !ti.trim().is_empty() => (t.artist, t.title) = (a.trim().to_string(), ti.trim().to_string()),
+                    _ => t.title = value,
+                }
+                t.guessed = false;
+                m.add_to(pid, Payload::Dz(vec![t]), cx)
+            }
             _ => {}
         });
         cx.notify();
@@ -336,6 +385,7 @@ impl Shell {
                 PromptKind::Describe(_) => ("Playlist description".into(), "Save", false),
                 PromptKind::Delete(pid) => (format!("Delete \u{201c}{}\u{201d}?", self.model.read(cx).playlist_name_of(pid)).into(), "Delete", true),
                 PromptKind::CoverPassword(..) => ("Change playlist cover".into(), "Continue", false),
+                PromptKind::SongName(..) => ("Check the song name".into(), "Download", false),
             };
             let body: AnyElement = match &p.input {
                 Some(i) if matches!(p.kind, PromptKind::CoverPassword(..)) => div()
@@ -344,6 +394,13 @@ impl Shell {
                     .gap_3()
                     .child(div().text_sm().text_color(dim()).child("Navidrome needs your password to change covers. crate only uses it to sign in this once and never saves it."))
                     .child(Input::new(i).mask_toggle())
+                    .into_any_element(),
+                Some(i) if matches!(p.kind, PromptKind::SongName(..)) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_sm().text_color(dim()).child("This comes from a YouTube video, so crate guessed the name from its title. Fix it if it's wrong, as Artist - Title."))
+                    .child(Input::new(i))
                     .into_any_element(),
                 Some(i) => Input::new(i).into_any_element(),
                 None => div()

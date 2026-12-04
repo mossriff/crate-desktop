@@ -16,6 +16,8 @@ pub mod romaji;
 pub mod settings;
 pub mod setup;
 pub mod import;
+pub mod youtube;
+pub mod recommend;
 
 /// crate's cache folder (~/.cache/crate).
 pub fn cache_dir() -> std::path::PathBuf {

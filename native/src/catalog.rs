@@ -4,7 +4,7 @@ use crate::model::{list_key, Model, Panel, Route};
 use crate_core::deezer::{DzAlbum, DzArtist, DzTrack};
 use crate_core::downloads::{Job, Limiter, Status};
 use crate_core::library::find_song;
-use crate_core::model::Track;
+use crate_core::model::{PlSource, Track, WebPlaylist};
 use crate_core::player::Action;
 use gpui::{Context, Task};
 use serde_json::json;
@@ -16,6 +16,7 @@ pub enum SearchKind {
     Track,
     Album,
     Artist,
+    Playlist,
 }
 
 impl SearchKind {
@@ -23,6 +24,7 @@ impl SearchKind {
         match s {
             "album" => SearchKind::Album,
             "artist" => SearchKind::Artist,
+            "playlist" => SearchKind::Playlist,
             _ => SearchKind::Track,
         }
     }
@@ -31,6 +33,7 @@ impl SearchKind {
             SearchKind::Track => "track",
             SearchKind::Album => "album",
             SearchKind::Artist => "artist",
+            SearchKind::Playlist => "playlist",
         }
     }
 }
@@ -39,6 +42,23 @@ pub enum Results {
     Tracks(Arc<Vec<DzTrack>>),
     Albums(Arc<Vec<DzAlbum>>),
     Artists(Arc<Vec<DzArtist>>),
+    Playlists(Arc<Vec<WebPlaylist>>),
+    Failed(String),
+}
+
+/// Suggested songs for a playlist.
+#[derive(Clone)]
+pub enum RecState {
+    Loading,
+    Done(Arc<Vec<DzTrack>>),
+    Failed(String),
+}
+
+/// YouTube results for a song search.
+#[derive(Clone)]
+pub enum YtState {
+    Searching,
+    Done(Arc<Vec<DzTrack>>),
     Failed(String),
 }
 
@@ -190,11 +210,38 @@ impl Model {
         self.search_q = q.clone();
         self.search_seq += 1;
         let seq = self.search_seq;
+        self.yt_results = None;
         if q.is_empty() {
             self.results = None;
             self.lib_matches = None;
             self.searching = false;
             cx.notify();
+            return;
+        }
+        // a pasted playlist link opens the playlist; a video link shows that video
+        if let Some(id) = crate_core::youtube::playlist_id_in(&q) {
+            self.searching = false;
+            return self.go(Route::WebPlaylist(PlSource::Youtube, id), cx);
+        }
+        if let Some(id) = crate_core::deezer::playlist_id_in(&q) {
+            self.searching = false;
+            return self.go(Route::WebPlaylist(PlSource::Deezer, id), cx);
+        }
+        if let Some(video) = crate_core::youtube::video_id_in(&q) {
+            self.results = Some(Results::Tracks(Arc::new(vec![])));
+            self.lib_matches = None;
+            self.searching = false;
+            self.yt_results = Some(YtState::Searching);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let r = cx.background_executor().spawn(async move { crate_core::youtube::video(&video) }).await;
+                let _ = this.update(cx, |m, cx| {
+                    if m.search_seq == seq {
+                        m.got_youtube(r.map(|t| vec![t]), cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         self.searching = true;
@@ -208,6 +255,25 @@ impl Model {
                         SearchKind::Track => dz.search_tracks(&q).map(|v| Results::Tracks(Arc::new(v))),
                         SearchKind::Album => dz.search_albums(&q).map(|v| Results::Albums(Arc::new(v))),
                         SearchKind::Artist => dz.search_artists(&q).map(|v| Results::Artists(Arc::new(v))),
+                        SearchKind::Playlist => {
+                            let q2 = q.clone();
+                            let yt = std::thread::spawn(move || crate_core::youtube::search_playlists(&q2));
+                            let d = dz.search_playlists(&q);
+                            let y = yt.join().unwrap_or_else(|_| Err(anyhow::anyhow!("YouTube search failed")));
+                            match (d, y) {
+                                (Err(e), Err(_)) => Err(e),
+                                (d, y) => {
+                                    // both sources, taking turns
+                                    let (d, y) = (d.unwrap_or_default(), y.unwrap_or_default());
+                                    let mut all = vec![];
+                                    for k in 0..d.len().max(y.len()) {
+                                        all.extend(d.get(k).cloned());
+                                        all.extend(y.get(k).cloned());
+                                    }
+                                    Ok(Results::Playlists(Arc::new(all)))
+                                }
+                            }
+                        }
                     }
                     .unwrap_or_else(|e| Results::Failed(format!("{e:#}")));
                     (res, c.search_library(&q).ok())
@@ -219,6 +285,10 @@ impl Model {
                 }
                 if let Results::Tracks(t) = &res {
                     m.check_owned(t.to_vec(), cx);
+                    // nothing in the catalog: try YouTube
+                    if t.is_empty() {
+                        m.search_youtube(cx);
+                    }
                 }
                 m.results = Some(res);
                 m.lib_matches = mine;
@@ -227,6 +297,139 @@ impl Model {
             });
         })
         .detach();
+    }
+
+    /// Suggest songs for a playlist (once its songs are loaded; kept until refreshed).
+    pub fn load_recs(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.recs.contains_key(pid) {
+            return;
+        }
+        let Some(pl) = self.cache.get(pid).cloned() else { return };
+        if pl.tracks.is_empty() {
+            return; // nothing to go on yet
+        }
+        self.recs.insert(pid.to_string(), RecState::Loading);
+        let (dz, round, hidden, pid) = (self.dz.clone(), self.rec_round.get(pid).copied().unwrap_or(0), self.rec_hidden.get(pid).cloned().unwrap_or_default(), pid.to_string());
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { crate_core::recommend::for_playlist(&dz, &pl.tracks, round, &hidden) }).await;
+            let _ = this.update(cx, |m, cx| {
+                let st = match r {
+                    Ok(v) => {
+                        m.check_owned(v.clone(), cx);
+                        RecState::Done(Arc::new(v))
+                    }
+                    Err(e) => RecState::Failed(format!("{e:#}")),
+                };
+                m.recs.insert(pid, st);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Other suggestions: the shown ones aren't suggested again.
+    pub fn refresh_recs(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if let Some(RecState::Done(v)) = self.recs.remove(pid) {
+            self.rec_hidden.entry(pid.to_string()).or_default().extend(v.iter().map(|t| t.id));
+        }
+        *self.rec_round.entry(pid.to_string()).or_insert(0) += 1;
+        self.load_recs(pid, cx);
+        cx.notify();
+    }
+
+    /// Add a suggestion to its playlist (downloading it if you don't have it).
+    pub fn add_rec(&mut self, pid: &str, t: DzTrack, cx: &mut Context<Self>) {
+        if let Some(RecState::Done(v)) = self.recs.get(pid) {
+            let rest: Vec<DzTrack> = v.iter().filter(|x| x.id != t.id).cloned().collect();
+            self.recs.insert(pid.to_string(), RecState::Done(Arc::new(rest)));
+        }
+        self.rec_hidden.entry(pid.to_string()).or_default().insert(t.id);
+        let payload = match self.owned.get(&t.id).cloned().flatten() {
+            Some(lib) => Payload::Lib(vec![lib]),
+            None => Payload::Dz(vec![t]),
+        };
+        self.add_to(Some(pid.to_string()), payload, cx);
+    }
+
+    /// Look the current search up on YouTube too.
+    pub fn search_youtube(&mut self, cx: &mut Context<Self>) {
+        let (q, seq) = (self.search_q.clone(), self.search_seq);
+        if q.is_empty() {
+            return;
+        }
+        self.yt_results = Some(YtState::Searching);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { crate_core::youtube::search(&q) }).await;
+            let _ = this.update(cx, |m, cx| {
+                if m.search_seq == seq {
+                    m.got_youtube(r, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn got_youtube(&mut self, r: anyhow::Result<Vec<DzTrack>>, cx: &mut Context<Self>) {
+        self.yt_results = Some(match r {
+            Ok(t) => {
+                self.check_owned(t.clone(), cx);
+                YtState::Done(Arc::new(t))
+            }
+            Err(e) => YtState::Failed(format!("{e:#}")),
+        });
+        cx.notify();
+    }
+
+    /// Load a playlist found online (at most 500 songs).
+    pub fn load_web_playlist(&mut self, src: PlSource, id: String, cx: &mut Context<Self>) {
+        let key = (src, id.clone());
+        if let Some(p) = self.web_playlists.get(&key) {
+            let t = p.1.clone();
+            return self.check_owned(t, cx);
+        }
+        let dz = self.dz.clone();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move {
+                    match src {
+                        PlSource::Deezer => dz.playlist(&id, 500),
+                        PlSource::Youtube => crate_core::youtube::playlist(&id, 500),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                match r {
+                    Ok(p) => {
+                        m.check_owned(p.1.clone(), cx);
+                        m.web_playlists.insert(key, Arc::new(p));
+                    }
+                    Err(e) => m.toast(format!("Couldn't open the playlist: {e:#}"), true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Save an online playlist as one of yours: with the songs you have, and (`download`)
+    /// downloading the rest.
+    pub fn save_web_playlist(&mut self, key: (PlSource, String), download: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.web_playlists.get(&key).cloned() else { return };
+        let (pl, tracks) = (&p.0, &p.1);
+        if tracks.iter().any(|t| !self.owned.contains_key(&t.id)) {
+            return self.toast("Still checking which songs you have. Try again in a moment.", false, cx);
+        }
+        let have: Vec<Track> = tracks.iter().filter_map(|t| self.owned.get(&t.id).cloned().flatten()).collect();
+        let payload = if download {
+            Payload::Dz(tracks.to_vec())
+        } else if have.is_empty() {
+            return self.toast("You don't have any of these songs yet", false, cx);
+        } else {
+            Payload::Lib(have)
+        };
+        self.create_playlist(pl.title.clone(), Some(payload), true, cx);
     }
 
     /// Work out which catalog songs are already in the library (8 lookups at a time).
@@ -289,6 +492,26 @@ impl Model {
                     Err(e) => m.toast(format!("Couldn't load album: {e:#}"), true, cx),
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the catalog page of an artist from your library, found by name.
+    pub fn open_dz_artist_named(&mut self, name: String, cx: &mut Context<Self>) {
+        let dz = self.dz.clone();
+        let n = name.clone();
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { dz.search_artists(&n) }).await;
+            let _ = this.update(cx, |m, cx| {
+                let low = name.to_lowercase();
+                match r {
+                    Ok(list) => match list.iter().find(|a| a.name.to_lowercase() == low).or(list.first()) {
+                        Some(a) => m.go(Route::DzArtist(a.id), cx),
+                        None => m.toast(format!("Couldn't find {name} online"), true, cx),
+                    },
+                    Err(e) => m.toast(format!("Couldn't search: {e:#}"), true, cx),
+                }
             });
         })
         .detach();
@@ -381,6 +604,13 @@ impl Model {
                 if tracks.is_empty() {
                     return;
                 }
+                // one video whose name was guessed: check it first (the shell asks)
+                if let [t] = tracks.as_slice() {
+                    if t.guessed && !matches!(self.owned.get(&t.id), Some(Some(_))) {
+                        self.name_wanted = Some((pid, t.clone()));
+                        return cx.notify();
+                    }
+                }
                 let Some(d) = self.downloads.clone() else { return self.toast("Downloads aren't available", true, cx) };
                 let what = if tracks.len() == 1 { format!("\u{201c}{}\u{201d}", tracks[0].title) } else { format!("{} songs", tracks.len()) };
                 d.add(tracks, pid);
@@ -389,7 +619,9 @@ impl Model {
         }
     }
 
-    pub fn create_playlist(&mut self, name: String, then: Option<Payload>, cx: &mut Context<Self>) {
+    /// Make a playlist, then add `then` to it. `open`: show it afterwards (it's always shown
+    /// when made empty).
+    pub fn create_playlist(&mut self, name: String, then: Option<Payload>, open: bool, cx: &mut Context<Self>) {
         let c = self.client.clone();
         cx.spawn(async move |this, cx| {
             let n2 = name.clone();
@@ -398,10 +630,14 @@ impl Model {
                 Ok(id) => {
                     m.toast(format!("Created \u{201c}{name}\u{201d}"), false, cx);
                     // make the new name known before add_to uses it in its message
-                    m.playlists.push(crate_core::model::PlaylistSummary { id: id.clone(), name, song_count: 0, duration: 0., cover_art: None });
+                    m.playlists.push(crate_core::model::PlaylistSummary { id: id.clone(), name, song_count: 0, duration: 0., cover_art: None, created: None });
                     m.reload_playlists(cx);
+                    let show = open || then.is_none();
                     if let Some(p) = then {
-                        m.add_to(Some(id), p, cx);
+                        m.add_to(Some(id.clone()), p, cx);
+                    }
+                    if show {
+                        m.go(Route::Playlist(id), cx);
                     }
                 }
                 Err(e) => m.toast(format!("Couldn't create playlist: {e:#}"), true, cx),

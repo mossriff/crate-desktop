@@ -4,7 +4,7 @@ use crate::covers::Covers;
 use crate::catalog::{Results, SearchKind, Toast};
 use crate_core::deezer::{Deezer, DzAlbum, DzArtist, DzTrack};
 use crate_core::downloads::{DownloadEvents, Downloads, Job, Limiter};
-use crate_core::model::{AlbumSummary, ArtistSummary, LibrarySearch, Playlist, PlaylistSummary, Track};
+use crate_core::model::{AlbumSummary, ArtistSummary, LibrarySearch, PlSource, Playlist, PlaylistSummary, Track, WebPlaylist};
 use crate_core::player::{Action, Events, Player, PlayerState, Progress};
 use crate_core::settings::Settings;
 use crate_core::subsonic::Client;
@@ -24,12 +24,50 @@ pub enum Route {
     Search,
     DzAlbum(u64),
     DzArtist(u64),
+    /// a playlist found online (Deezer or YouTube)
+    WebPlaylist(PlSource, String),
     Lyrics,
     Settings,
     /// one setup step, opened from Settings
     Setup(crate::onboarding::Step),
     /// bring Spotify playlists over (Exportify CSV files)
     Import,
+}
+
+/// Sidebar playlist order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlSort {
+    /// your own, by dragging
+    Custom,
+    /// recently played first
+    Played,
+    /// newest first
+    Added,
+    /// A–Z
+    Name,
+}
+
+impl PlSort {
+    pub const ALL: [PlSort; 4] = [PlSort::Custom, PlSort::Played, PlSort::Added, PlSort::Name];
+    pub fn key(self) -> &'static str {
+        match self {
+            PlSort::Custom => "custom",
+            PlSort::Played => "played",
+            PlSort::Added => "added",
+            PlSort::Name => "name",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        Self::ALL.into_iter().find(|x| x.key() == s).unwrap_or(PlSort::Custom)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PlSort::Custom => "Custom order",
+            PlSort::Played => "Recently played",
+            PlSort::Added => "Recently added",
+            PlSort::Name => "Name",
+        }
+    }
 }
 
 /// Lyrics display: original text, original + romaji underneath, or romaji only.
@@ -159,6 +197,11 @@ pub struct Model {
     pub covers: Covers,
     pub clock: Entity<Clock>,
     pub playlists: Vec<PlaylistSummary>,
+    /// how the sidebar orders playlists, your own order (ids, for PlSort::Custom) and when
+    /// each was last played (unix seconds)
+    pub pl_sort: PlSort,
+    pub pl_order: Vec<String>,
+    pub pl_played: HashMap<String, i64>,
     pub route: Route,
     pub history: Vec<Route>,
     pub future: Vec<Route>,
@@ -194,6 +237,17 @@ pub struct Model {
     pub(crate) search_seq: u64,
     pub dz_albums: HashMap<u64, Arc<(DzAlbum, Vec<DzTrack>)>>,
     pub dz_artists: HashMap<u64, Arc<(DzArtist, Vec<DzTrack>, Vec<DzAlbum>)>>,
+    /// YouTube results for the current song search (asked for, or because the catalog had none)
+    pub yt_results: Option<crate::catalog::YtState>,
+    /// suggested songs by playlist, how many times they were refreshed, and songs not to
+    /// suggest again
+    pub recs: HashMap<String, crate::catalog::RecState>,
+    pub rec_round: HashMap<String, u64>,
+    pub rec_hidden: HashMap<String, std::collections::HashSet<u64>>,
+    pub web_playlists: HashMap<(PlSource, String), Arc<(WebPlaylist, Vec<DzTrack>)>>,
+    /// a YouTube video about to be downloaded, whose artist and title were guessed: the
+    /// playlist it goes to, and the song (the shell asks you to check the name)
+    pub name_wanted: Option<(Option<String>, DzTrack)>,
     pub toast: Option<Toast>,
     /// Navidrome's own-API session (for playlist covers); in memory only, it was made from the password
     pub nd_session: Option<String>,
@@ -289,6 +343,7 @@ impl Model {
                 (Some("setup"), _) => Some(Route::Setup(crate::onboarding::Step::Tools)),
                 (Some("dzAlbum"), _) => v["id"].as_u64().map(Route::DzAlbum),
                 (Some("dzArtist"), _) => v["id"].as_u64().map(Route::DzArtist),
+                (Some("webPlaylist"), Some(id)) => serde_json::from_value(v["source"].clone()).ok().map(|s| Route::WebPlaylist(s, id.to_string())),
                 _ => None,
             })
             .unwrap_or(Route::Home);
@@ -310,6 +365,9 @@ impl Model {
             Some("downloads") => Panel::Downloads,
             _ => Panel::None,
         };
+        let pl_sort = PlSort::parse(settings.get("plSort").as_ref().and_then(|v| v.as_str()).unwrap_or(""));
+        let pl_order: Vec<String> = settings.get("plOrder").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let pl_played: HashMap<String, i64> = settings.get("plPlayed").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let search_history: Vec<String> = settings.get("searchHistory").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let search_q = settings.get("searchQ").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let search_kind = SearchKind::parse(settings.get("searchKind").as_ref().and_then(|v| v.as_str()).unwrap_or("track"));
@@ -367,6 +425,9 @@ impl Model {
             covers,
             clock,
             playlists: vec![],
+            pl_sort,
+            pl_order,
+            pl_played,
             route,
             history: vec![],
             future: vec![],
@@ -395,6 +456,12 @@ impl Model {
             search_seq: 0,
             dz_albums: HashMap::new(),
             dz_artists: HashMap::new(),
+            yt_results: None,
+            recs: HashMap::new(),
+            rec_round: HashMap::new(),
+            rec_hidden: HashMap::new(),
+            web_playlists: HashMap::new(),
+            name_wanted: None,
             toast: None,
             nd_session: None,
             cover_wants_password: None,
@@ -459,6 +526,11 @@ impl Model {
     pub fn play_tracks(&mut self, tracks: Vec<Track>, start: usize, source: Option<String>, cx: &mut Context<Self>) {
         if tracks.is_empty() {
             return;
+        }
+        if let Some(id) = source.as_deref().filter(|s| self.playlists.iter().any(|p| p.id == *s)) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            self.pl_played.insert(id.to_string(), now);
+            self.persist("plPlayed", json!(self.pl_played));
         }
         self.queue_source = source;
         self.send(Action::SetQueue { tracks, start });
@@ -556,6 +628,7 @@ impl Model {
             Route::Search => json!({ "type": "search" }),
             Route::DzAlbum(id) => json!({ "type": "dzAlbum", "id": id }),
             Route::DzArtist(id) => json!({ "type": "dzArtist", "id": id }),
+            Route::WebPlaylist(s, id) => json!({ "type": "webPlaylist", "source": s, "id": id }),
             Route::Lyrics | Route::Setup(_) | Route::Import => Value::Null,
             Route::Settings => json!({ "type": "settings" }),
         };
@@ -635,6 +708,7 @@ impl Model {
             }
             Route::DzAlbum(id) => self.load_dz_album(id, cx),
             Route::DzArtist(id) => self.load_dz_artist(id, cx),
+            Route::WebPlaylist(s, id) => self.load_web_playlist(s, id, cx),
             Route::Home => {
                 self.load_album_kind("recent".into(), cx);
                 self.load_album_kind("frequent".into(), cx);
@@ -768,6 +842,39 @@ impl Model {
     }
 
     // ------------------------------------------------------------ settings
+    /// Playlists in the sidebar's order.
+    pub fn sidebar_playlists(&self) -> Vec<PlaylistSummary> {
+        let mut v = self.playlists.clone();
+        match self.pl_sort {
+            // ones not placed yet (new) go first, the rest in your order
+            PlSort::Custom => v.sort_by_key(|p| self.pl_order.iter().position(|x| *x == p.id).map(|k| k + 1).unwrap_or(0)),
+            PlSort::Played => v.sort_by_key(|p| std::cmp::Reverse(self.pl_played.get(&p.id).copied().unwrap_or(0))),
+            PlSort::Added => v.sort_by(|a, b| b.created.cmp(&a.created)),
+            PlSort::Name => v.sort_by_key(|p| p.name.to_lowercase()),
+        }
+        v
+    }
+
+    pub fn set_pl_sort(&mut self, s: PlSort, cx: &mut Context<Self>) {
+        self.pl_sort = s;
+        self.persist("plSort", json!(s.key()));
+        cx.notify();
+    }
+
+    /// Drag a playlist in the sidebar onto another: it takes that one's place. Switches to your
+    /// own order, starting from what's shown.
+    pub fn move_playlist(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = self.sidebar_playlists().into_iter().map(|p| p.id).collect();
+        let (Some(a), Some(b)) = (ids.iter().position(|x| x == from), ids.iter().position(|x| x == to)) else { return };
+        let id = ids.remove(a);
+        ids.insert(b, id);
+        self.pl_order = ids;
+        self.pl_sort = PlSort::Custom;
+        self.persist("plOrder", json!(self.pl_order));
+        self.persist("plSort", json!(PlSort::Custom.key()));
+        cx.notify();
+    }
+
     pub(crate) fn persist(&self, key: &str, v: Value) {
         let s = self.settings.clone();
         let key = key.to_string();
