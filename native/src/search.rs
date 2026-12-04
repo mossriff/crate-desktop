@@ -111,6 +111,7 @@ impl Shell {
         let checked: Vec<bool> = list.iter().map(|t| m.owned.contains_key(&t.id)).collect();
         let show_album = lay.content_w >= 720.;
         let previewing = m.previewing;
+        let pv_loading = previewing.is_some() && !m.preview_playing();
         let shell = cx.entity();
         (0..list.len())
             .map(|i| {
@@ -172,9 +173,11 @@ impl Shell {
                                     .when(!pv, |d| d.invisible().group_hover("dzrow", |s| s.visible()))
                                     .tooltip(tip(if has { "Play" } else if pv { "Stop preview" } else { "30-second preview. This song isn\u{2019}t in your library yet." }))
                                     .child(if has {
-                                        icon(IconName::Play, 16., text())
+                                        icon(IconName::Play, 16., text()).into_any_element()
+                                    } else if pv && pv_loading {
+                                        spinner(format!("pv-load-{}", t.id), 16., accent())
                                     } else {
-                                        icon(IconName::Headphones, 16., if pv { accent() } else { text() })
+                                        icon(IconName::Headphones, 16., if pv { accent() } else { text() }).into_any_element()
                                     })
                                     .on_click(move |_: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
@@ -781,7 +784,7 @@ impl Shell {
                 ];
                 this.open_menu(ev.position(), items, cx);
             })));
-        let rows = self.dz_rows(tracks, true, lay, cx);
+        let rows = self.dz_rows(tracks, false, lay, cx); // each song has its own cover
         let content = div()
             .id("web-playlist")
             .size_full()

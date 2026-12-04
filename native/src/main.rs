@@ -200,6 +200,27 @@ fn start_app(client: Client, window: &mut gpui::Window, cx: &mut App) -> Entity<
             })
             .detach();
     }
+    if let Ok(video) = std::env::var("CRATE_DEMO_PREVIEW") {
+        // test hook: preview a YouTube video, then report what the preview did
+        let m = model.clone();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let t = crate_core::deezer::DzTrack { id: crate_core::youtube::track_id(&video), title: "test".into(), preview: Some(format!("yt:{video}")), yt: Some(video), ..Default::default() };
+                let start = std::time::Instant::now();
+                let _ = cx.update(|_, cx| m.update(cx, |m, cx| m.toggle_preview(&t, cx)));
+                for _ in 0..60 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    let st = cx.update(|_, cx| (m.read(cx).previewing, m.read(cx).preview_playing())).unwrap_or((None, false));
+                    eprintln!("PREVIEW {:>5.1}s previewing={} playing={}", start.elapsed().as_secs_f32(), st.0.is_some(), st.1);
+                    if st.1 || st.0.is_none() {
+                        let _ = cx.update(|_, cx| m.read(cx).preview.stop());
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
     if std::env::var("CRATE_DEMO_PLAY").is_ok() {
         // test hook: start playing (the harness mutes the player and turns off scrobbling)
         let m = model.clone();

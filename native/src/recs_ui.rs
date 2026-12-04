@@ -9,8 +9,8 @@ use crate_core::deezer::DzTrack;
 
 impl Shell {
     /// Rows for the suggestions (a heading first); the list makes each as tall as its own rows.
+    /// They're only looked up once scrolled into view (the list calls `load_recs`).
     pub(super) fn rec_rows(&mut self, pid: &str, cov: f32, show_album: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.model.update(cx, |m, cx| m.load_recs(pid, cx));
         let m = self.model.read(cx);
         let has_songs = m.cache.get(pid).is_some_and(|p| !p.tracks.is_empty());
         let state = m.recs.get(pid).cloned();
@@ -61,9 +61,10 @@ impl Shell {
                 list.sort_by_key(|t| !matches!(m.owned.get(&t.id), Some(Some(_))));
                 let list = Arc::new(list);
                 let (covers, previewing, model, shell) = (m.covers.clone(), m.previewing, self.model.clone(), cx.entity());
+                let loading = !m.preview_playing();
                 for (i, t) in list.iter().enumerate() {
                     let lib = m.owned.get(&t.id).cloned().flatten();
-                    out.push(rec_row(i, t, lib, list.clone(), pid, previewing == Some(t.id), cov, show_album, &covers, &model, &shell));
+                    out.push(rec_row(i, t, lib, list.clone(), pid, previewing == Some(t.id), loading, cov, show_album, &covers, &model, &shell));
                 }
             }
         }
@@ -79,6 +80,7 @@ fn rec_row(
     list: Arc<Vec<DzTrack>>,
     pid: &str,
     pv: bool,
+    loading: bool,
     cov: f32,
     show_album: bool,
     covers: &crate::covers::Covers,
@@ -138,7 +140,13 @@ fn rec_row(
                         .cursor_pointer()
                         .when(!pv, |d| d.invisible().group_hover("recrow", |s| s.visible()))
                         .tooltip(tip(if has { "Play" } else if pv { "Stop preview" } else { "30-second preview" }))
-                        .child(if has { icon(IconName::Play, 16., text()) } else { icon(IconName::Headphones, 16., if pv { accent() } else { text() }) })
+                        .child(if has {
+                            icon(IconName::Play, 16., text()).into_any_element()
+                        } else if pv && loading {
+                            spinner(format!("rec-load-{}", t.id), 16., accent())
+                        } else {
+                            icon(IconName::Headphones, 16., if pv { accent() } else { text() }).into_any_element()
+                        })
                         .on_click(move |_: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             play1(cx);

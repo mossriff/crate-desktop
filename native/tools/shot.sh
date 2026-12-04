@@ -8,6 +8,7 @@
 #        CRATE_BENCH=f  run the scroll benchmark and write stats to f
 #        CRATE_DEMO_EDIT=1  playlist-editing self-test on a throwaway playlist (use AFTER=12)
 #        CRATE_DEMO_PLAY=1  start playing (muted) after 3 s
+#        CRATE_DEMO_PREVIEW=<video>  preview a YouTube video, print how long it takes to start (then stop it)
 #        AFTER=s        keep the app running this long after the screenshot
 #        SRC=dir        use dir/cfg, dir/data and dir/cache instead of your real config (tools/demo-shots.sh)
 # Uses copies of the real config (player muted) in $XDG_RUNTIME_DIR/crate-test, deleted afterwards.

@@ -11,6 +11,8 @@ pub trait PreviewEvents: Send + 'static {
     /// `Some(id)` when a preview starts playing, `None` when it stops (ended, stopped or failed).
     fn previewing(&self, id: Option<u64>);
     fn failed(&self, id: u64, error: String);
+    /// The preview's sound has started (it can take a few seconds to fetch).
+    fn started(&self, _id: u64) {}
 }
 
 enum Cmd {
@@ -78,7 +80,10 @@ impl Preview {
                             Ok(sink)
                         })();
                         match started {
-                            Ok(s) => cur = Some((id, s)),
+                            Ok(s) => {
+                                cur = Some((id, s));
+                                events.started(id);
+                            }
                             Err(e) => {
                                 events.failed(id, format!("{e:#}"));
                                 events.previewing(None);

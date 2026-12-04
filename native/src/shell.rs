@@ -130,6 +130,15 @@ pub fn icon(name: IconName, size: f32, color: impl Into<gpui::Hsla>) -> Icon {
     Icon::new(name).size(px(size)).text_color(color.into())
 }
 
+/// A turning loading circle.
+pub fn spinner(id: impl Into<SharedString>, size: f32, color: impl Into<gpui::Hsla>) -> AnyElement {
+    icon(IconName::LoaderCircle, size, color)
+        .with_animation(gpui::ElementId::Name(id.into()), gpui::Animation::new(std::time::Duration::from_millis(900)).repeat(), |i, t| {
+            i.transform(gpui::Transformation::rotate(gpui::percentage(t)))
+        })
+        .into_any_element()
+}
+
 fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
     let text: SharedString = text.into();
     move |w, cx| Tooltip::new(text.clone()).build(w, cx)
@@ -973,6 +982,7 @@ impl Shell {
         // suggested songs, as extra rows after the playlist's own (not while filtering)
         let rec_els: Vec<AnyElement> = if editable && filter.is_empty() { self.rec_rows(&pl.id, cov, show_album, cx) } else { vec![] };
         let n_recs = rec_els.len();
+        let rec_pid = (n_recs > 0).then(|| pl.id.clone());
         let rec_cells = Rc::new(std::cell::RefCell::new(rec_els.into_iter().map(Some).collect::<Vec<_>>()));
         // every selected row drags the whole selection; built once per frame, shared by all
         let sel_drag = (picked.len() > 1).then(|| {
@@ -992,6 +1002,10 @@ impl Shell {
                     }
                     let n = i - lead; // position among the shown songs
                     if n >= rows_for_list.len() {
+                        // scrolled down to the suggestions: look them up (once)
+                        if let Some(pid) = &rec_pid {
+                            model.update(_cx, |m, cx| m.load_recs(pid, cx));
+                        }
                         // a suggestion (each is drawn once per frame, then handed over here)
                         let el = rec_cells.borrow_mut().get_mut(n - rows_for_list.len()).and_then(Option::take);
                         return div().w_full().h(px(row)).pr(px(row_pr)).children(el);

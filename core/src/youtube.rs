@@ -204,9 +204,13 @@ fn relevance(q: &str, t: &DzTrack) -> f32 {
 /// niche songs often live). The ones matching more of the search come first; on a tie, songs
 /// before videos.
 pub fn search(q: &str) -> Result<Vec<DzTrack>> {
-    let songs = call("search", json!({ "query": q, "params": SONGS }))?;
-    let mut out: Vec<DzTrack> = items(&songs).into_iter().filter_map(|it| song_from(it, Some(false))).collect();
-    if let Ok(v) = videos(q) {
+    // both at once
+    let (songs, vids) = std::thread::scope(|s| {
+        let v = s.spawn(|| videos(q));
+        (call("search", json!({ "query": q, "params": SONGS })), v.join().unwrap_or_else(|_| Ok(vec![])))
+    });
+    let mut out: Vec<DzTrack> = items(&songs?).into_iter().filter_map(|it| song_from(it, Some(false))).collect();
+    if let Ok(v) = vids {
         for t in v {
             // hour-long mixes and loops aren't songs
             if t.duration > 0.0 && t.duration < 20.0 * 60.0 && !out.iter().any(|o| o.id == t.id) {
@@ -407,41 +411,30 @@ pub fn clean_video(title: &str, channel: &str) -> (String, String) {
     (channel, t.trim_matches(|c| c == '"' || c == '“' || c == '”').to_string())
 }
 
+/// YouTube makes yt-dlp's default (TV) client sit out a 5-second ad before the audio; the
+/// visionOS client gets it straight away. The defaults stay as the fallback.
+const CLIENTS: &str = "youtube:player_client=visionos,default";
+
 fn ytdlp() -> PathBuf {
     crate::setup::tool_path("yt-dlp").unwrap_or_else(|| "yt-dlp".into())
 }
 
-/// 30 seconds of a video's audio as MP3, from a bit into the song, for previews. (YouTube
-/// refuses its audio to anything but yt-dlp, so yt-dlp cuts the clip; it takes a few seconds.)
+/// 30 seconds of a video's audio as MP3, from a bit into the song, for previews. YouTube only
+/// gives its audio to yt-dlp, and fetching the whole song is as quick as a part of it (a
+/// second or two), so the clip is cut here.
 pub fn preview_mp3(video: &str) -> Result<Vec<u8>> {
     let dir = std::env::temp_dir().join(format!("crate-preview-{}-{video}", std::process::id()));
-    let r = clip(video, &dir, "*40-70").or_else(|_| clip(video, &dir, "*0-30")); // short songs: the start
+    let r = download(video, &dir, |_| {}).and_then(|f| clip(&f, 40).or_else(|_| clip(&f, 0))); // short songs: from the start
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
 
-fn clip(video: &str, dir: &Path, section: &str) -> Result<Vec<u8>> {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir)?;
-    let out = Command::new(ytdlp())
-        .env("PATH", crate::setup::child_path())
-        .args(["-f", "bestaudio", "--no-playlist", "--no-warnings", "-q", "--download-sections", section, "-o"])
-        .arg(dir.join("clip.%(ext)s"))
-        .arg(format!("https://www.youtube.com/watch?v={video}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("couldn't start yt-dlp")?;
-    let file = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_stem().is_some_and(|s| s == "clip"));
-    let Some(file) = file.filter(|_| out.status.success()) else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("YouTube wouldn't play this one").trim_start_matches("ERROR: "));
-    };
+fn clip(file: &Path, start: u32) -> Result<Vec<u8>> {
     // the player reads MP3 (YouTube sends Opus)
     let mp3 = Command::new(crate::setup::tool_path("ffmpeg").unwrap_or_else(|| "ffmpeg".into()))
         .env("PATH", crate::setup::child_path())
-        .args(["-nostdin", "-loglevel", "error", "-i"])
-        .arg(&file)
+        .args(["-nostdin", "-loglevel", "error", "-ss", &start.to_string(), "-t", "30", "-i"])
+        .arg(file)
         .args(["-vn", "-c:a", "libmp3lame", "-b:a", "160k", "-f", "mp3", "-"])
         .stderr(Stdio::null())
         .output()
@@ -459,7 +452,7 @@ pub fn download(video: &str, dir: &Path, mut progress: impl FnMut(f64)) -> Resul
     std::fs::create_dir_all(dir)?;
     let mut child = Command::new(ytdlp())
         .env("PATH", crate::setup::child_path())
-        .args(["-f", "bestaudio", "--no-playlist", "--no-warnings", "--newline", "--progress", "--progress-template", "download:pct %(progress._percent_str)s", "--print", "after_move:filepath", "-o"])
+        .args(["--extractor-args", CLIENTS, "-f", "bestaudio", "--no-playlist", "--no-warnings", "--newline", "--progress", "--progress-template", "download:pct %(progress._percent_str)s", "--print", "after_move:filepath", "-o"])
         .arg(dir.join("%(id)s.%(ext)s"))
         .arg(format!("https://www.youtube.com/watch?v={video}"))
         .stdout(Stdio::piped())

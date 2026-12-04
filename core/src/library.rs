@@ -64,13 +64,39 @@ fn strip_brackets(s: &str) -> String {
 
 /// Find a library song matching a title/artist/duration, if any.
 pub fn find_song(client: &Client, title: &str, artist: &str, duration: f64) -> Option<Track> {
-    let nt = norm(title);
-    if nt.is_empty() {
+    if norm(title).is_empty() {
         return None;
     }
     let q = strip_brackets(title);
     let q = if q.is_empty() { title.to_string() } else { q };
-    let songs = client.search_songs(&q, 40).ok()?;
+    best_match(client.search_songs(&q, 40).ok()?, title, artist, duration)
+}
+
+/// The whole library by normalised title, for checking many songs at once without a search
+/// per song.
+pub struct Index(std::collections::HashMap<String, Vec<Track>>);
+
+impl Index {
+    pub fn load(client: &Client) -> anyhow::Result<Self> {
+        let mut m: std::collections::HashMap<String, Vec<Track>> = std::collections::HashMap::new();
+        for t in client.all_songs()? {
+            m.entry(norm(&t.title)).or_default().push(t);
+        }
+        Ok(Index(m))
+    }
+
+    /// Same answer as `find_song`.
+    pub fn find(&self, title: &str, artist: &str, duration: f64) -> Option<Track> {
+        best_match(self.0.get(&norm(title))?.clone(), title, artist, duration)
+    }
+}
+
+/// The candidate that is this song: same title, and the same artist or length.
+fn best_match(songs: Vec<Track>, title: &str, artist: &str, duration: f64) -> Option<Track> {
+    let nt = norm(title);
+    if nt.is_empty() {
+        return None;
+    }
     let mut best: Option<(f64, Track)> = None;
     for s in songs {
         if norm(&s.title) != nt {

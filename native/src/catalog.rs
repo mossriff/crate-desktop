@@ -444,6 +444,12 @@ impl Model {
                 .background_executor()
                 .spawn(async move {
                     let mut out = vec![];
+                    // many songs (a playlist): one look at the whole library instead of a search each
+                    if need.len() > 40 {
+                        if let Ok(idx) = crate_core::library::Index::load(&c) {
+                            return need.iter().map(|t| (t.id, idx.find(&t.title, &t.artist, t.duration))).collect();
+                        }
+                    }
                     for chunk in need.chunks(8) {
                         let part: Vec<(u64, Option<Track>)> = std::thread::scope(|s| {
                             let hs: Vec<_> = chunk.iter().map(|t| s.spawn(|| (t.id, find_song(&c, &t.title, &t.artist, t.duration)))).collect();
@@ -550,6 +556,7 @@ impl Model {
         let v = if self.player_state.muted { 0.0 } else { self.player_state.volume };
         self.preview.play(t.id, &url, (v * v).max(0.05)); // same loudness curve as the player
         self.previewing = Some(t.id);
+        self.preview_started = None;
         self.toast(format!("Preview: {} (30 s)", t.title), false, cx);
     }
 

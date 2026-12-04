@@ -259,6 +259,8 @@ pub struct Model {
     pub preview: crate_core::preview::Preview,
     /// catalog id of the song being previewed
     pub previewing: Option<u64>,
+    /// the preview whose sound has started (until then it's still being fetched)
+    pub preview_started: Option<u64>,
     pub(crate) toast_seq: u64,
     /// Settings page: audio cache size, and how many library songs have a loudness measurement
     pub storage: Option<crate::prefs::Storage>,
@@ -286,6 +288,7 @@ enum Ev {
     Jobs(Vec<Job>, Limiter),
     Finished(Job),
     Previewing(Option<u64>),
+    PreviewStarted(u64),
     PreviewFailed(String),
 }
 
@@ -297,6 +300,9 @@ impl crate_core::preview::PreviewEvents for Bridge {
     }
     fn failed(&self, _id: u64, error: String) {
         let _ = self.0.send_blocking(Ev::PreviewFailed(error));
+    }
+    fn started(&self, id: u64) {
+        let _ = self.0.send_blocking(Ev::PreviewStarted(id));
     }
 }
 impl DownloadEvents for Bridge {
@@ -393,7 +399,14 @@ impl Model {
                             cx.notify();
                         });
                     }
+                    Ev::PreviewStarted(id) => {
+                        let _ = this.update(cx, |m, cx| {
+                            m.preview_started = Some(id);
+                            cx.notify();
+                        });
+                    }
                     Ev::PreviewFailed(e) => {
+                        eprintln!("preview failed: {e}");
                         let _ = this.update(cx, |m, cx| m.toast(format!("Preview failed: {e}"), true, cx));
                     }
                     Ev::Finished(job) => {
@@ -469,6 +482,7 @@ impl Model {
             lyr_mode,
             preview,
             previewing: None,
+            preview_started: None,
             toast_seq: 0,
             storage: None,
             loud_scan_started: false,
@@ -513,6 +527,11 @@ impl Model {
         self.ensure_lyrics(cx);
         self.update_art_accent(cx);
         cx.notify();
+    }
+
+    /// A preview is making sound (not just loading).
+    pub fn preview_playing(&self) -> bool {
+        self.previewing.is_some() && self.preview_started == self.previewing
     }
 
     pub fn current(&self) -> Option<&Track> {
