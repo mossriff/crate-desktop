@@ -216,6 +216,21 @@ impl Deezer {
         Ok(Self::data(&self.get(&format!("/artist/{id}/top"), &[("limit", n.as_str())])?).iter().map(|t| track_from(t, None)).collect())
     }
 
+    /// A public link to an album's cover (500 px), found by artist and album name.
+    pub fn album_cover_url(&self, artist: &str, album: &str) -> Option<String> {
+        let q = format!("artist:\"{artist}\" album:\"{album}\"");
+        let mut found = Self::data(&self.get("/search/album", &[("q", q.as_str()), ("limit", "10")]).ok()?);
+        if found.is_empty() {
+            // looser: names spelled a little differently
+            found = Self::data(&self.get("/search/album", &[("q", format!("{artist} {album}").as_str()), ("limit", "10")]).ok()?);
+        }
+        let want = crate::library::norm(album);
+        found
+            .iter()
+            .find(|a| crate::library::norm(&s(&a["title"])) == want && crate::library::artist_overlap(artist, &s(&a["artist"]["name"])))
+            .and_then(|a| os(&a["cover_big"]).or_else(|| os(&a["cover_xl"])))
+    }
+
     pub fn search_playlists(&self, q: &str) -> Result<Vec<WebPlaylist>> {
         Ok(Self::data(&self.get("/search/playlist", &[("q", q), ("limit", "30")])?).iter().map(playlist_from).collect())
     }
@@ -297,5 +312,18 @@ impl Deezer {
             genre: genres.join(", "),
             cover_url: os(&album["cover_xl"]).or_else(|| os(&album["cover_big"])),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Talks to Deezer: `cargo test -p crate-core -- --ignored cover_link`
+    #[test]
+    #[ignore]
+    fn cover_link_live() {
+        let dz = super::Deezer::new();
+        let u = dz.album_cover_url("Beck", "Mellow Gold").unwrap();
+        assert!(u.starts_with("https://"), "{u}");
+        assert!(dz.album_cover_url("Beck", "No Such Album Really").is_none());
     }
 }

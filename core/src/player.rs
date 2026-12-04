@@ -397,7 +397,17 @@ impl<E: Events> Engine<E> {
                     return;
                 }
             }
-            let _ = tx.send(Msg::Cover { track_id: t.id, url: format!("file://{}", path.display()) });
+            // known already: just the public link (so mprisence never tries uploading the file)
+            if let Some(url) = public_cover_known(&t) {
+                let _ = tx.send(Msg::Cover { track_id: t.id, url });
+                return;
+            }
+            let _ = tx.send(Msg::Cover { track_id: t.id.clone(), url: format!("file://{}", path.display()) });
+            // Discord (through mprisence) can't show a file on this computer, and uploading it
+            // somewhere is unreliable: give it the album's public cover link when there is one
+            if let Some(url) = public_cover(&t) {
+                let _ = tx.send(Msg::Cover { track_id: t.id, url });
+            }
         });
     }
 
@@ -816,4 +826,43 @@ impl<E: Events> Engine<E> {
             }
         }
     }
+}
+
+fn cover_key(t: &Track) -> Option<(String, String)> {
+    let artist = t.artists.first().map(|a| a.name.clone()).unwrap_or_else(|| t.artist.clone());
+    if t.album.trim().is_empty() || artist.trim().is_empty() {
+        return None;
+    }
+    Some((format!("{}\t{}", artist.to_lowercase(), t.album.to_lowercase()), artist))
+}
+
+fn public_covers() -> std::collections::HashMap<String, String> {
+    dirs::cache_dir().and_then(|d| std::fs::read(d.join("crate/public-covers.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The album's public cover link, if it was looked up before.
+fn public_cover_known(t: &Track) -> Option<String> {
+    public_covers().get(&cover_key(t)?.0).filter(|u| !u.is_empty()).cloned()
+}
+
+/// A public link to a song's album cover (from Deezer), remembered per album on disk so each
+/// album is only looked up once ("" = Deezer doesn't have it).
+fn public_cover(t: &Track) -> Option<String> {
+    static DZ: std::sync::OnceLock<crate::deezer::Deezer> = std::sync::OnceLock::new();
+    static LOCK: Mutex<()> = Mutex::new(());
+    let (key, artist) = cover_key(t)?;
+    let path = dirs::cache_dir()?.join("crate/public-covers.json");
+    if public_covers().contains_key(&key) {
+        return None; // looked up before and not found
+    }
+    let dz = DZ.get_or_init(crate::deezer::Deezer::new);
+    let url = dz.album_cover_url(&artist, &t.album);
+    if url.is_none() && dz.raw("/genre").is_err() {
+        return None; // offline: don't remember a miss
+    }
+    let _g = LOCK.lock().unwrap();
+    let mut all = public_covers();
+    all.insert(key, url.clone().unwrap_or_default());
+    let _ = std::fs::write(&path, serde_json::to_vec(&all).unwrap_or_default());
+    url
 }
