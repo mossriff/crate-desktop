@@ -784,87 +784,35 @@ impl Shell {
                 })
                 .collect()
         };
-        let m = self.model.read(cx);
-        // cards fill the row evenly instead of leaving a ragged gap on the right
-        let avail = lay.content_w - 64.;
-        let per_row = ((avail + 20.) / (184. + 20.)).floor().max(1.);
-        let card_w = ((avail - 20. * (per_row - 1.)) / per_row).clamp(150., 240.);
-        let cover_w = card_w - 28.;
-        let playing_src = if m.player_state.playing { m.queue_source.clone() } else { None };
-        let cards: Vec<AnyElement> = m
-            .playlists
+        // your playlists: the same cards as the album rows, laid out in whole rows (letting
+        // them wrap on their own made the last one jump between rows while resizing)
+        let pl_cards: Vec<library::Card> = self
+            .model
+            .read(cx)
+            .sidebar_playlists() // in the sidebar's order
             .iter()
-            .map(|p| {
-                let id = p.id.clone();
-                let id_play = p.id.clone();
-                let is_playing = playing_src.as_deref() == Some(p.id.as_str());
-                div()
-                    .id(SharedString::from(format!("card-{}", p.id)))
-                    .group("card")
-                    .w(px(card_w))
-                    .p(px(14.)) // in pixels, like the cover's width (card_w - 28)
-                    .rounded_xl()
-                    .bg(panel())
-                    .hover(|s| s.bg(panel2()))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .relative()
-                            .child(cover_el(m.covers.get(p.cover_art.as_deref().or(Some(&p.id)), LARGE), cover_w, 8.))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("card-play-{}", p.id)))
-                                    .absolute()
-                                    .right(px(8.))
-                                    .bottom(px(8.))
-                                    .size(px(46.))
-                                    .rounded_full()
-                                    .bg(accent())
-                                    .shadow_lg()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(!is_playing, |d| d.invisible().group_hover("card", |s| s.visible()))
-                                    .hover(|s| s.opacity(0.9))
-                                    .tooltip(tip(if is_playing { "Pause" } else { "Play" }))
-                                    .child(icon(if is_playing { IconName::Pause } else { IconName::Play }, 20., accent_ink()))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        let id = id_play.clone();
-                                        this.model.update(cx, |m, cx| {
-                                            if m.queue_source.as_deref() == Some(id.as_str()) && m.player_state.index.is_some() {
-                                                m.send(Action::Toggle);
-                                            } else {
-                                                m.play_playlist(id, false, cx);
-                                            }
-                                        });
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(if is_playing { accent() } else { text() }).child(p.name.clone()))
-                            .child(div().truncate().text_sm().text_color(dim()).child(format!("{} · {}", songs(p.song_count as usize), fmt_long(p.duration)))),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go(Route::Playlist(id.clone()), cx)))
-                    .into_any_element()
+            .map(|p| library::Card {
+                key: format!("pl-{}", p.id).into(),
+                title: p.name.clone().into(),
+                sub: format!("{} \u{00b7} {}", songs(p.song_count as usize), fmt_long(p.duration)).into(),
+                cover: library::CoverRef::Nav(Some(p.cover_art.clone().unwrap_or_else(|| p.id.clone()))),
+                round: false,
+                open: Route::Playlist(p.id.clone()),
+                play: Some(p.id.clone()),
+                payload: None,
             })
             .collect();
+        let playlists = self.cards_wrap(&pl_cards, lay.content_w - 64., cx);
         let content = div()
             .id("home")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.home_scroll)
-            .px_8()
+            .px(px(32.)) // the cards fill content_w - 64
             .py_7()
             .child(div().text_3xl().font_weight(FontWeight::BOLD).mb_6().child("Welcome back"))
             .child(div().text_xl().font_weight(FontWeight::BOLD).mb_4().child("Your playlists"))
-            .child(div().flex().flex_wrap().gap_5().children(cards))
+            .child(playlists)
             .children(album_rows);
         div()
             .size_full()
