@@ -36,8 +36,22 @@ pub(super) fn card_metrics(avail: f32) -> (usize, f32) {
     (per_row, card_w)
 }
 
+/// Card padding and the space between cover and text (pixels).
+const CARD_PAD: f32 = 14.;
+const CARD_GAP: f32 = 12.;
+/// The title and subtitle lines' heights, in rems (they grow with the text size).
+const TITLE_LH: f32 = 1.5;
+const SUB_LH: f32 = 1.375;
+
+/// A card's height: padding, the square cover, and two lines of text. Everything in it has a
+/// set size, so grids can lay rows out exactly.
+pub(super) fn card_height(card_w: f32) -> f32 {
+    let rem = 16. * crate::theme::text_pct() as f32 / 100.;
+    card_w + CARD_GAP + (TITLE_LH + SUB_LH) * rem
+}
+
 pub(super) fn card_el(c: &Card, card_w: f32, covers: &Covers, playing_src: &Option<String>, shell: &Entity<Shell>) -> gpui::Stateful<gpui::Div> {
-    let cover_w = card_w - 28.;
+    let cover_w = card_w - CARD_PAD * 2.;
     let (open, play) = (c.open.clone(), c.play.clone());
     let is_playing = play.is_some() && *playing_src == play;
     let (s1, s2, s3) = (shell.clone(), shell.clone(), shell.clone());
@@ -50,15 +64,17 @@ pub(super) fn card_el(c: &Card, card_w: f32, covers: &Covers, playing_src: &Opti
         .id(gpui::ElementId::Name(format!("card-{}", c.key).into()))
         .group("gcard")
         .w(px(card_w))
+        .h(px(card_height(card_w)))
+        .overflow_hidden()
         .flex_none()
-        .p_3p5()
+        .p(px(CARD_PAD))
         .rounded_xl()
         .bg(panel())
         .hover(|s| s.bg(panel2()))
         .cursor_pointer()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(CARD_GAP))
         .when_some(c.payload.clone(), |d, p| d.on_drag(DragItem::new(p), |d, _, _, cx| drag_ghost(d, cx)))
         .when_some(payload, |d, p| {
             d.on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
@@ -111,8 +127,8 @@ pub(super) fn card_el(c: &Card, card_w: f32, covers: &Covers, playing_src: &Opti
                 .flex()
                 .flex_col()
                 .when(c.round, |d| d.items_center())
-                .child(div().max_w_full().truncate().font_weight(FontWeight::SEMIBOLD).text_color(if is_playing { accent() } else { text() }).child(c.title.clone()))
-                .child(div().max_w_full().truncate().text_sm().text_color(dim()).child(c.sub.clone())),
+                .child(div().max_w_full().h(gpui::rems(TITLE_LH)).line_height(gpui::rems(TITLE_LH)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(if is_playing { accent() } else { text() }).child(c.title.clone()))
+                .child(div().max_w_full().h(gpui::rems(SUB_LH)).line_height(gpui::rems(SUB_LH)).overflow_hidden().truncate().text_sm().text_color(dim()).child(c.sub.clone())),
         )
         .on_click(move |_: &ClickEvent, _, cx| {
             let r = open.clone();
@@ -350,7 +366,7 @@ impl Shell {
         }
         let (per_row, card_w) = card_metrics(avail);
         let gap = 20.;
-        let row_h = card_w - 28. + 28. + 12. + 44. + gap;
+        let row_h = card_height(card_w) + gap;
         let rows = cards.len().div_ceil(per_row);
         let (covers, playing_src) = {
             let m = self.model.read(cx);
