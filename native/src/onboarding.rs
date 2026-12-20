@@ -131,6 +131,13 @@ impl Onboarding {
         v
     }
 
+    /// Focus handles of every text box here, so the app around it doesn't take focus back on a click.
+    pub fn input_focus(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+        [&self.music, &self.nd_url, &self.nd_user, &self.nd_pass, &self.sl_user, &self.sl_pass]
+            .map(|i| gpui::Focusable::focus_handle(i.read(cx), cx))
+            .to_vec()
+    }
+
     fn val(i: &Entity<InputState>, cx: &gpui::App) -> String {
         i.read(cx).value().trim().to_string()
     }

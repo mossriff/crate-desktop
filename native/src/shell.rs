@@ -1568,6 +1568,11 @@ impl Render for Shell {
         let filter_focus = gpui::Focusable::focus_handle(self.filter.read(cx), cx);
         let search_focus = gpui::Focusable::focus_handle(self.search_input.read(cx), cx);
         let prompt_focus = self.prompt.as_ref().and_then(|p| p.input.as_ref()).map(|i| gpui::Focusable::focus_handle(i.read(cx), cx));
+        // only while the setup page is open, so a box left focused there can't hold on to the shortcuts
+        let setup_focus = match (&route, &self.setup) {
+            (Route::Setup(_), Some((_, ob, _))) => ob.read(cx).input_focus(cx),
+            _ => vec![],
+        };
         div()
             .size_full()
             .flex()
@@ -1580,7 +1585,8 @@ impl Render for Shell {
             .track_focus(&self.focus)
             // clicking anywhere outside the text box hands keyboard shortcuts back to the app
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                let typing = filter_focus.is_focused(window) || search_focus.is_focused(window) || prompt_focus.as_ref().map(|f| f.is_focused(window)).unwrap_or(false);
+                let typing = filter_focus.is_focused(window) || search_focus.is_focused(window) || prompt_focus.as_ref().map(|f| f.is_focused(window)).unwrap_or(false)
+                    || setup_focus.iter().any(|f| f.is_focused(window));
                 if !typing {
                     window.focus(&this.focus, cx);
                 }
